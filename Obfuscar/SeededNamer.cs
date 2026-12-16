@@ -145,6 +145,11 @@ namespace Obfuscar
             return HashIdentifier("ns", originalNamespace);
         }
 
+        public string HashAssemblyName(string originalAssemblyName)
+        {
+            return HashIdentifier("asm", originalAssemblyName);
+        }
+
         public string HashTypeName(string originalFullName, string originalSimpleName)
         {
             string aritySuffix = ExtractGenericAritySuffix(originalSimpleName);

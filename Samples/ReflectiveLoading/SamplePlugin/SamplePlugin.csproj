@@ -7,6 +7,9 @@
     <Product>AcmeSecretPluginSuite</Product>
     <AssemblyTitle>AcmeSecretPluginTitle</AssemblyTitle>
     <Copyright>Copyright AcmeSecretCorp 2026</Copyright>
+    <AssemblyVersion>2.3.4.0</AssemblyVersion>
+    <FileVersion>2.3.4.5</FileVersion>
+    <InformationalVersion>2.3.4+sample-echo</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Contracts\Contracts.csproj" />

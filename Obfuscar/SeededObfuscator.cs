@@ -172,6 +172,10 @@ namespace Obfuscar
 
         private readonly HashSet<TypeDefinition> _injectedTypes =
             new HashSet<TypeDefinition>(RefEqualityComparer<TypeDefinition>.Instance);
+        private readonly Dictionary<AssemblyInfo, SeededAssemblyMetadata> _origAssemblyMetadata =
+            new Dictionary<AssemblyInfo, SeededAssemblyMetadata>(RefEqualityComparer<AssemblyInfo>.Instance);
+        private readonly Dictionary<AssemblyNameReference, string> _origAssemblyRefNames =
+            new Dictionary<AssemblyNameReference, string>(RefEqualityComparer<AssemblyNameReference>.Instance);
 
         private bool _prepared;
         private bool _constStringsLowered;
@@ -212,6 +216,10 @@ namespace Obfuscar
             // Snapshot all in-project assemblies first.
             foreach (AssemblyInfo info in _project.AssemblyList)
             {
+                _origAssemblyMetadata[info] = CaptureAssemblyMetadata(info.Definition);
+                foreach (AssemblyNameReference asmRef in info.Definition.MainModule.AssemblyReferences)
+                    RecordAssemblyReferenceIfSeeded(asmRef);
+
                 foreach (TypeDefinition type in info.GetAllTypeDefinitions())
                     SnapshotType(type);
             }
@@ -764,8 +772,12 @@ namespace Obfuscar
                     }
                 }
 
-                // Embed non-reversible seed verification marker (R7).
-                SeedMarker.Embed(info.Definition, _project.Settings.Seed);
+                // Embed non-reversible seed verification marker + encrypted original assembly identity/version metadata (R7).
+                SeedMarker.Embed(info.Definition, _project.Settings.Seed, _origAssemblyMetadata[info]);
+
+                // Rename AssemblyDef/ModuleDef/AssemblyRef names so caller assembly names do not remain in #Strings or cross-assembly typeof() #Blob entries (R4).
+                if (_project.Settings.RenameAssemblies)
+                    RenameAssemblyIdentity(info);
 
                 if (!_project.Settings.SuppressIldasm)
                     continue;
@@ -1776,6 +1788,9 @@ namespace Obfuscar
             if (tr.DeclaringType != null)
                 PlanTypeReference(tr.DeclaringType);
 
+            if (tr.Scope is AssemblyNameReference scopeAsmRef)
+                RecordAssemblyReferenceIfSeeded(scopeAsmRef);
+
             if (tr is TypeDefinition)
                 return;
 
@@ -2550,6 +2565,79 @@ namespace Obfuscar
                 if (StrippedMetadataAttributes.Contains(attrs[i].AttributeType.FullName))
                     attrs.RemoveAt(i);
             }
+        }
+
+        private static SeededAssemblyMetadata CaptureAssemblyMetadata(AssemblyDefinition assembly)
+        {
+            string GetAssemblyAttrString(string attrFullName)
+            {
+                var attr = assembly.CustomAttributes.FirstOrDefault(a => a.AttributeType.FullName == attrFullName);
+                if (attr == null || attr.ConstructorArguments.Count < 1)
+                    return string.Empty;
+                return attr.ConstructorArguments[0].Value as string ?? string.Empty;
+            }
+
+            return new SeededAssemblyMetadata(
+                assemblyName: assembly.Name.Name,
+                assemblyFullName: assembly.Name.FullName,
+                assemblyVersion: assembly.Name.Version?.ToString() ?? string.Empty,
+                fileVersion: GetAssemblyAttrString("System.Reflection.AssemblyFileVersionAttribute"),
+                informationalVersion: GetAssemblyAttrString("System.Reflection.AssemblyInformationalVersionAttribute"),
+                title: GetAssemblyAttrString("System.Reflection.AssemblyTitleAttribute"),
+                product: GetAssemblyAttrString("System.Reflection.AssemblyProductAttribute"),
+                configuration: GetAssemblyAttrString("System.Reflection.AssemblyConfigurationAttribute"));
+        }
+
+        private void RecordAssemblyReferenceIfSeeded(AssemblyNameReference asmRef)
+        {
+            if (asmRef == null || _origAssemblyRefNames.ContainsKey(asmRef))
+                return;
+
+            if (IsSeededAssemblyName(asmRef.Name, asmRef.PublicKeyToken))
+                _origAssemblyRefNames[asmRef] = asmRef.Name;
+        }
+
+        private void RenameAssemblyIdentity(AssemblyInfo info)
+        {
+            var assembly = info.Definition;
+            var module = assembly.MainModule;
+
+            // Update InternalsVisibleTo friend assembly names if they reference seeded assemblies.
+            foreach (CustomAttribute ca in assembly.CustomAttributes)
+            {
+                if (ca.AttributeType.FullName != "System.Runtime.CompilerServices.InternalsVisibleToAttribute" ||
+                    ca.ConstructorArguments.Count < 1 ||
+                    !(ca.ConstructorArguments[0].Value is string friendVal))
+                    continue;
+
+                int comma = friendVal.IndexOf(',');
+                string friendName = comma >= 0 ? friendVal.Substring(0, comma).Trim() : friendVal.Trim();
+                if (IsSeededAssemblyName(friendName, null))
+                {
+                    string hashedFriend = _namer.HashAssemblyName(friendName);
+                    string updated = comma >= 0 ? hashedFriend + friendVal.Substring(comma) : hashedFriend;
+                    ca.ConstructorArguments[0] = new CustomAttributeArgument(ca.ConstructorArguments[0].Type, updated);
+                }
+            }
+
+            // Rename seeded AssemblyNameReferences (both in MainModule.AssemblyReferences and TypeReference.Scope clones).
+            foreach (AssemblyNameReference asmRef in module.AssemblyReferences)
+                RecordAssemblyReferenceIfSeeded(asmRef);
+
+            foreach (ExportedType exported in module.ExportedTypes)
+            {
+                if (exported.Scope is AssemblyNameReference expRef)
+                    RecordAssemblyReferenceIfSeeded(expRef);
+            }
+
+            foreach (var kvp in _origAssemblyRefNames)
+                kvp.Key.Name = _namer.HashAssemblyName(kvp.Value);
+
+            // Rename this assembly and its main module identity (output filename on disk remains unchanged).
+            string hashedSelf = _namer.HashAssemblyName(info.Name);
+            string ext = Path.GetExtension(module.Name);
+            assembly.Name.Name = hashedSelf;
+            module.Name = hashedSelf + (string.IsNullOrEmpty(ext) ? ".dll" : ext);
         }
 
         private static MethodDefinition GetOrCreateStaticConstructor(TypeDefinition type, ModuleDefinition module)

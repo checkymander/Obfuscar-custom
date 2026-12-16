@@ -32,7 +32,8 @@ Configure seeded obfuscation via standard `<Var name="..." value="..." />` entri
 | `Seed` | `""` (disabled) | *(required to enable)* | Secret seed (e.g., build identifier). Drives HMAC-SHA256 keyed naming for namespaces, types, fields, properties, events, methods, parameters, generic parameters, string helper types/keys, PE timestamps, and the seed marker. |
 | `KeepPublicApi` | `true` | `false` | When `Seed` is set, public API, interfaces, and cross-assembly contracts are renamed by default. Set explicitly to `true` to keep public API unrenamed. Existing skip rules (`<SkipType>`, `[Obfuscation(Exclude = true)]`, P/Invoke entry points, runtime-required names) continue to work. |
 | `HideAttributeStrings` | `false` | Matches `HideStrings` (`true`) | Encodes string (`string`, `string[]`, `object`, `object[]`) arguments on caller-defined custom attributes in `#Blob` and injects a deterministic runtime decoder into attribute constructors and property setters. |
-| `StripAssemblyMetadata` | `false` | `true` | Strips build/diagnostic metadata attributes (`AssemblyTitle`, `AssemblyProduct`, `AssemblyCompany`, `AssemblyConfiguration`, `AssemblyDescription`, `AssemblyCopyright`, `AssemblyTrademark`, `AssemblyInformationalVersion`, `AssemblyFileVersion`, `AssemblyMetadata`, `AssemblyCulture`, `DebuggerDisplay`, `DebuggerTypeProxy`, `GeneratedCode`, `Obsolete`) and removes the PE Win32 version resource (`VS_VERSION_INFO`). Set to `false` if an executable must retain Win32 icons/manifests. |
+| `StripAssemblyMetadata` | `false` | `true` | Strips build/diagnostic metadata attributes (`AssemblyTitle`, `AssemblyProduct`, `AssemblyCompany`, `AssemblyConfiguration`, `AssemblyDescription`, `AssemblyCopyright`, `AssemblyTrademark`, `AssemblyInformationalVersion`, `AssemblyFileVersion`, `AssemblyMetadata`, `AssemblyCulture`, `DebuggerDisplay`, `DebuggerTypeProxy`, `GeneratedCode`, `Obsolete`) and removes the PE Win32 version resource (`VS_VERSION_INFO`). Original identity and version strings are preserved in encrypted form inside the seed marker resource. Set to `false` if an executable must retain Win32 icons/manifests. |
+| `RenameAssemblies` | `false` | `true` | Renames `AssemblyDef.Name`, `ModuleDef.Name`, seeded `AssemblyRef.Name`s, cross-assembly `typeof(...)` scopes, and seeded `[InternalsVisibleTo]` targets to deterministic seeded hashes while keeping the original filename on disk. Reflective loaders resolve renamed dependencies via `AssemblyLoadContext` (`AssemblyName.GetAssemblyName`) and can recover the original assembly name/version string via `SeedMarker.TryReadMetadata(...)`. |
 | `SkipAssemblies` | `""` | `""` | Semicolon- or comma-separated assembly name patterns (wildcards or `^regex`) that must **not** be treated as seeded external dependencies during separate-run obfuscation (e.g., third-party NuGet libraries on `AssemblySearchPath`). |
 | `SeededAssemblies` | `""` | `""` | Optional allowlist of external assembly name patterns to treat as seeded dependencies. When empty, all non-framework assemblies resolved from search paths (excluding `SkipAssemblies` and `Exclude="true"` modules) are treated as seeded dependencies. |
 
@@ -57,13 +58,12 @@ Configure seeded obfuscation via standard `<Var name="..." value="..." />` entri
 
 ## String & Metadata Coverage and Known Limitations
 
-With `Seed` set (and default `HideStrings=true`, `HideAttributeStrings=true`, `StripAssemblyMetadata=true`):
-- Covered: `ldstr` literals (including AQN strings and protocol names), `const string` fields (lowered to `static readonly` initialized in `.cctor` and hidden), optional `string` parameter default values (cleared from metadata), caller-defined custom attribute `string`/`string[]`/`object` constructor and property arguments, all renamed namespaces/types/members/parameters/generic parameters/compiler-generated backing fields and state machines, generated assembly metadata attributes, Win32 `VS_VERSION_INFO` resources, and PE debug PDB paths.
+With `Seed` set (and default `HideStrings=true`, `HideAttributeStrings=true`, `StripAssemblyMetadata=true`, `RenameAssemblies=true`):
+- Covered: `ldstr` literals (including AQN strings and protocol names), `const string` fields (lowered to `static readonly` initialized in `.cctor` and hidden), optional `string` parameter default values (cleared from metadata), caller-defined custom attribute `string`/`string[]`/`object` constructor and property arguments, all renamed namespaces/types/members/parameters/generic parameters/compiler-generated backing fields and state machines, caller `AssemblyDef.Name` / `ModuleDef.Name` / `AssemblyRef.Name` / cross-assembly `typeof(...)` assembly names / `[InternalsVisibleTo]` targets, generated assembly metadata attributes (reversibly encrypted in the seed marker resource), Win32 `VS_VERSION_INFO` resources, and PE debug PDB paths.
 - Cannot be hidden without breaking the runtime (reported explicitly):
   - **External/framework custom attribute string arguments** required at runtime (e.g. `[JsonPropertyName("...")]`, `[DataMember(Name = "...")]`, `[DllImport("...")]`, `[UnmanagedCallersOnly(EntryPoint = "...")]`) because their attribute types live in unmodified external assemblies.
   - **Public string fields** used as named arguments on custom attributes (`[MyAttr(Field = "...")]`) because the CLR writes fields directly during attribute instantiation without invoking an IL setter.
-  - **Assembly and module simple names** (`AssemblyDef.Name`, `ModuleDef.Name`, `AssemblyRef.Name`) and **cross-assembly `typeof(...)` custom attribute blobs** (`"<obfType>, OtherAssembly, Version=..., Culture=..., PublicKeyToken=..."`), which the CLR loader requires to locate and bind referenced assemblies by file/assembly name.
-  - **`[InternalsVisibleTo]`** friend assembly names (kept because CoreCLR enforces them at runtime for cross-assembly `internal` access).
+  - **Cross-assembly `typeof(...)` custom attribute format suffix** (`, Version=..., Culture=neutral, PublicKeyToken=null` appended by ECMA-335 after the obfuscated type and obfuscated assembly hash) and **`[InternalsVisibleTo]`** entries targeting non-seeded/external assemblies.
   - **C# `u8` UTF-8 string literals** (`"..."u8`, compiled as raw RVA `ReadOnlySpan<byte>` blobs) and raw `.resx`/`.resources` payload values.
   - **P/Invoke native DLL names and entry points** in the `ImplMap` table (required verbatim by the OS loader).
   - **Framework references** (`System.*`, `Microsoft.*`, `mscorlib`, `netstandard`), which are out of scope.
@@ -83,25 +83,43 @@ Consumers that discover types structurally (interface assignability, constructor
   - `NullabilityInfoContext` looks up internal `NullableAttribute` by name and will not report nullability metadata if that compiler-generated type is renamed.
   - Enum member names are renamed (affecting `Enum.Parse`/`ToString`); use `<SkipEnums value="true" />` or `[Obfuscation(Exclude = true)]` when enum names must be preserved.
 
-### Verifying the Seed Marker
+### Verifying the Seed Marker & Reversing Assembly Identity / Version Metadata
 
-Each seeded assembly embeds a non-reversible commitment marker as an opaque manifest resource (derived via `HMAC-SHA256` from `Seed` — never revealing the seed or any plain-text marker name). Verify it using `Obfuscar.SeedMarker.Verify(assembly, seed)` / `Obfuscar.SeedMarker.Verify(path, seed)` or without referencing `Obfuscar.dll`:
+Each seeded assembly embeds an opaque manifest resource derived via `HMAC-SHA256` from `Seed` containing an Encrypt-then-MAC (`AES-256-CBC` + `HMAC-SHA256`, deterministic SIV-style IV) envelope with the original `AssemblyName`, `AssemblyFullName`, `AssemblyVersion`, `FileVersion`, `InformationalVersion`, `Title`, `Product`, and `Configuration` — without revealing the seed or any plain text.
+
+Verify and reverse it via `Obfuscar.SeedMarker.Verify(...)` / `Obfuscar.SeedMarker.TryReadMetadata(...)` (accepting either a loaded `Assembly` or a file path), or without referencing `Obfuscar.dll` at runtime (see [`Samples/ReflectiveLoading/Host/Program.cs`](Samples/ReflectiveLoading/Host/Program.cs)):
 
 ```csharp
-static bool VerifySeedMarker(Assembly assembly, string seed)
+static bool TryReadSeededMetadata(Assembly assembly, string seed, out (string Name, string FullName, string Version, string FileVersion, string InfoVersion) meta)
 {
+    meta = default;
     byte[] key = Encoding.UTF8.GetBytes(seed);
     byte[] nameHash = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("obfuscar:seed-marker:name"));
     string resourceName = Convert.ToHexString(nameHash, 0, 12).ToLowerInvariant();
     byte[] expectedToken = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("obfuscar:seed-marker:token"));
 
     using Stream? stream = assembly.GetManifestResourceStream(resourceName);
-    if (stream == null || stream.Length != expectedToken.Length)
-        return false;
+    if (stream == null) return false;
+    using var ms = new MemoryStream();
+    stream.CopyTo(ms);
+    byte[] env = ms.ToArray();
+    if (env.Length < 96) return false;
+    if (!CryptographicOperations.FixedTimeEquals(env.AsSpan(0, 32), expectedToken)) return false;
 
-    byte[] actual = new byte[expectedToken.Length];
-    stream.ReadExactly(actual);
-    return CryptographicOperations.FixedTimeEquals(actual, expectedToken);
+    int macOffset = env.Length - 32;
+    byte[] macKey = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("obfuscar:seed-marker:mac-key"));
+    byte[] expectedMac = HMACSHA256.HashData(macKey, env.AsSpan(0, macOffset));
+    if (!CryptographicOperations.FixedTimeEquals(env.AsSpan(macOffset, 32), expectedMac)) return false;
+
+    byte[] encKey = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("obfuscar:seed-marker:enc-key"));
+    using var aes = Aes.Create();
+    aes.Key = encKey;
+    byte[] plain = aes.DecryptCbc(env.AsSpan(48, macOffset - 48), env.AsSpan(32, 16), PaddingMode.PKCS7);
+
+    using var br = new BinaryReader(new MemoryStream(plain), Encoding.UTF8);
+    if (br.ReadByte() != 1) return false;
+    meta = (br.ReadString(), br.ReadString(), br.ReadString(), br.ReadString(), br.ReadString());
+    return true;
 }
 ```
 

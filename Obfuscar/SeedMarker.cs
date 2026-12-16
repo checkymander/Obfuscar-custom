@@ -34,14 +34,55 @@ using Mono.Cecil;
 namespace Obfuscar
 {
     /// <summary>
-    /// Embeds and verifies a non-reversible, plain-text-free seed commitment marker in obfuscated assemblies.
-    /// Consumers can verify whether an assembly was built with a specific seed without exposing the seed itself.
+    /// Original assembly identity and version metadata recovered by decrypting a seeded assembly's marker resource.
+    /// </summary>
+    public sealed class SeededAssemblyMetadata
+    {
+        public SeededAssemblyMetadata(
+            string assemblyName,
+            string assemblyFullName,
+            string assemblyVersion,
+            string fileVersion,
+            string informationalVersion,
+            string title,
+            string product,
+            string configuration)
+        {
+            AssemblyName = assemblyName ?? string.Empty;
+            AssemblyFullName = assemblyFullName ?? string.Empty;
+            AssemblyVersion = assemblyVersion ?? string.Empty;
+            FileVersion = fileVersion ?? string.Empty;
+            InformationalVersion = informationalVersion ?? string.Empty;
+            Title = title ?? string.Empty;
+            Product = product ?? string.Empty;
+            Configuration = configuration ?? string.Empty;
+        }
+
+        public string AssemblyName { get; }
+        public string AssemblyFullName { get; }
+        public string AssemblyVersion { get; }
+        public string FileVersion { get; }
+        public string InformationalVersion { get; }
+        public string Title { get; }
+        public string Product { get; }
+        public string Configuration { get; }
+    }
+
+    /// <summary>
+    /// Embeds, verifies, and decrypts a non-reversible seed commitment marker and authenticated
+    /// encrypted assembly identity/version metadata envelope in obfuscated assemblies.
     /// </summary>
     public static class SeedMarker
     {
         private const string NameDomain = "obfuscar:seed-marker:name";
         private const string TokenDomain = "obfuscar:seed-marker:token";
+        private const string EncKeyDomain = "obfuscar:seed-marker:enc-key";
+        private const string MacKeyDomain = "obfuscar:seed-marker:mac-key";
+        private const byte PayloadFormatVersion = 1;
         private const int TokenLength = 32;
+        private const int IvLength = 16;
+        private const int MacLength = 32;
+        private const int MinBlockLength = 16;
 
         /// <summary>
         /// Computes the deterministic opaque manifest resource name for the given seed.
@@ -70,50 +111,63 @@ namespace Obfuscar
         }
 
         /// <summary>
-        /// Verifies that a loaded runtime assembly carries the commitment marker for the specified seed.
+        /// Verifies that a loaded runtime assembly carries an authentic marker for the specified seed.
         /// </summary>
         public static bool Verify(Assembly assembly, string seed)
         {
+            return TryReadMetadata(assembly, seed, out _);
+        }
+
+        /// <summary>
+        /// Verifies that an assembly file on disk carries an authentic marker for the specified seed
+        /// without loading it into the runtime.
+        /// </summary>
+        public static bool Verify(string assemblyPath, string seed)
+        {
+            return TryReadMetadata(assemblyPath, seed, out _);
+        }
+
+        /// <summary>
+        /// Verifies the seed marker on a loaded runtime assembly and decrypts its original assembly identity and version metadata.
+        /// </summary>
+        public static bool TryReadMetadata(Assembly assembly, string seed, out SeededAssemblyMetadata metadata)
+        {
+            metadata = null;
             if (assembly == null || string.IsNullOrEmpty(seed))
                 return false;
 
             string resourceName = GetResourceName(seed);
             using (Stream stream = assembly.GetManifestResourceStream(resourceName))
             {
-                if (stream == null || stream.Length != TokenLength)
+                if (stream == null)
                     return false;
 
-                byte[] actual = new byte[TokenLength];
-                int offset = 0;
-                while (offset < TokenLength)
+                using (var ms = new MemoryStream())
                 {
-                    int read = stream.Read(actual, offset, TokenLength - offset);
-                    if (read <= 0)
-                        return false;
-                    offset += read;
+                    stream.CopyTo(ms);
+                    return TryDecodeEnvelope(ms.ToArray(), seed, out metadata);
                 }
-
-                return FixedTimeEquals(actual, GetToken(seed));
             }
         }
 
         /// <summary>
-        /// Verifies that an assembly file on disk carries the commitment marker for the specified seed
-        /// without loading it into the runtime.
+        /// Verifies the seed marker on an assembly file on disk (without loading it) and decrypts its original metadata.
         /// </summary>
-        public static bool Verify(string assemblyPath, string seed)
+        public static bool TryReadMetadata(string assemblyPath, string seed, out SeededAssemblyMetadata metadata)
         {
+            metadata = null;
             if (string.IsNullOrEmpty(assemblyPath) || string.IsNullOrEmpty(seed) || !File.Exists(assemblyPath))
                 return false;
 
             using (var asm = AssemblyDefinition.ReadAssembly(assemblyPath))
             {
-                return Verify(asm, seed);
+                return TryReadMetadata(asm, seed, out metadata);
             }
         }
 
-        internal static bool Verify(AssemblyDefinition assembly, string seed)
+        internal static bool TryReadMetadata(AssemblyDefinition assembly, string seed, out SeededAssemblyMetadata metadata)
         {
+            metadata = null;
             if (assembly == null || string.IsNullOrEmpty(seed))
                 return false;
 
@@ -121,19 +175,16 @@ namespace Obfuscar
             foreach (Resource res in assembly.MainModule.Resources)
             {
                 if (res is EmbeddedResource embedded && embedded.Name == resourceName)
-                {
-                    byte[] data = embedded.GetResourceData();
-                    return data != null && data.Length == TokenLength && FixedTimeEquals(data, GetToken(seed));
-                }
+                    return TryDecodeEnvelope(embedded.GetResourceData(), seed, out metadata);
             }
 
             return false;
         }
 
-        internal static void Embed(AssemblyDefinition assembly, string seed)
+        internal static void Embed(AssemblyDefinition assembly, string seed, SeededAssemblyMetadata metadata)
         {
             string resourceName = GetResourceName(seed);
-            byte[] token = GetToken(seed);
+            byte[] envelope = EncodeEnvelope(seed, metadata);
 
             var resources = assembly.MainModule.Resources;
             for (int i = resources.Count - 1; i >= 0; i--)
@@ -142,14 +193,185 @@ namespace Obfuscar
                     resources.RemoveAt(i);
             }
 
-            resources.Add(new EmbeddedResource(resourceName, Mono.Cecil.ManifestResourceAttributes.Public, token));
+            resources.Add(new EmbeddedResource(resourceName, Mono.Cecil.ManifestResourceAttributes.Public, envelope));
+        }
+
+        // Encrypt-then-MAC deterministic envelope: [32B seedToken][16B deterministic IV][AES-256-CBC ciphertext][32B HMAC-SHA256].
+        private static byte[] EncodeEnvelope(string seed, SeededAssemblyMetadata metadata)
+        {
+            byte[] token = GetToken(seed);
+            byte[] encKey = ComputeHmac(seed, EncKeyDomain);
+            byte[] macKey = ComputeHmac(seed, MacKeyDomain);
+            byte[] plaintext = SerializeMetadata(metadata);
+
+            // SIV-style deterministic IV derived from (encKey, plaintext) keeps output reproducible across runs (R5).
+            byte[] ivHash = ComputeHmacRaw(encKey, plaintext);
+            byte[] iv = new byte[IvLength];
+            Buffer.BlockCopy(ivHash, 0, iv, 0, IvLength);
+
+            byte[] ciphertext = EncryptAesCbc(encKey, iv, plaintext);
+
+            int macInputLen = TokenLength + IvLength + ciphertext.Length;
+            byte[] envelope = new byte[macInputLen + MacLength];
+            Buffer.BlockCopy(token, 0, envelope, 0, TokenLength);
+            Buffer.BlockCopy(iv, 0, envelope, TokenLength, IvLength);
+            Buffer.BlockCopy(ciphertext, 0, envelope, TokenLength + IvLength, ciphertext.Length);
+
+            byte[] mac = ComputeHmacRaw(macKey, envelope, 0, macInputLen);
+            Buffer.BlockCopy(mac, 0, envelope, macInputLen, MacLength);
+            return envelope;
+        }
+
+        private static bool TryDecodeEnvelope(byte[] envelope, string seed, out SeededAssemblyMetadata metadata)
+        {
+            metadata = null;
+            if (envelope == null || envelope.Length < TokenLength + IvLength + MinBlockLength + MacLength)
+                return false;
+
+            byte[] expectedToken = GetToken(seed);
+            byte[] actualToken = new byte[TokenLength];
+            Buffer.BlockCopy(envelope, 0, actualToken, 0, TokenLength);
+            if (!FixedTimeEquals(actualToken, expectedToken))
+                return false;
+
+            int macOffset = envelope.Length - MacLength;
+            byte[] macKey = ComputeHmac(seed, MacKeyDomain);
+            byte[] expectedMac = ComputeHmacRaw(macKey, envelope, 0, macOffset);
+            byte[] actualMac = new byte[MacLength];
+            Buffer.BlockCopy(envelope, macOffset, actualMac, 0, MacLength);
+            if (!FixedTimeEquals(actualMac, expectedMac))
+                return false;
+
+            byte[] iv = new byte[IvLength];
+            Buffer.BlockCopy(envelope, TokenLength, iv, 0, IvLength);
+            int cipherLen = macOffset - (TokenLength + IvLength);
+            byte[] ciphertext = new byte[cipherLen];
+            Buffer.BlockCopy(envelope, TokenLength + IvLength, ciphertext, 0, cipherLen);
+
+            byte[] encKey = ComputeHmac(seed, EncKeyDomain);
+            try
+            {
+                byte[] plaintext = DecryptAesCbc(encKey, iv, ciphertext);
+                return TryDeserializeMetadata(plaintext, out metadata);
+            }
+            catch (CryptographicException)
+            {
+                return false;
+            }
+        }
+
+        private static byte[] SerializeMetadata(SeededAssemblyMetadata metadata)
+        {
+            using (var ms = new MemoryStream())
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(PayloadFormatVersion);
+                bw.Write(metadata?.AssemblyName ?? string.Empty);
+                bw.Write(metadata?.AssemblyFullName ?? string.Empty);
+                bw.Write(metadata?.AssemblyVersion ?? string.Empty);
+                bw.Write(metadata?.FileVersion ?? string.Empty);
+                bw.Write(metadata?.InformationalVersion ?? string.Empty);
+                bw.Write(metadata?.Title ?? string.Empty);
+                bw.Write(metadata?.Product ?? string.Empty);
+                bw.Write(metadata?.Configuration ?? string.Empty);
+                bw.Flush();
+                return ms.ToArray();
+            }
+        }
+
+        private static bool TryDeserializeMetadata(byte[] data, out SeededAssemblyMetadata metadata)
+        {
+            metadata = null;
+            if (data == null || data.Length < 1)
+                return false;
+
+            try
+            {
+                using (var ms = new MemoryStream(data))
+                using (var br = new BinaryReader(ms, Encoding.UTF8))
+                {
+                    byte version = br.ReadByte();
+                    if (version != PayloadFormatVersion)
+                        return false;
+
+                    string asmName = br.ReadString();
+                    string asmFullName = br.ReadString();
+                    string asmVersion = br.ReadString();
+                    string fileVersion = br.ReadString();
+                    string infoVersion = br.ReadString();
+                    string title = br.ReadString();
+                    string product = br.ReadString();
+                    string configuration = br.ReadString();
+
+                    if (ms.Position != data.Length)
+                        return false;
+
+                    metadata = new SeededAssemblyMetadata(
+                        asmName, asmFullName, asmVersion, fileVersion, infoVersion, title, product, configuration);
+                    return true;
+                }
+            }
+            catch (EndOfStreamException)
+            {
+                return false;
+            }
+        }
+
+        private static byte[] EncryptAesCbc(byte[] key, byte[] iv, byte[] plaintext)
+        {
+            using (var aes = Aes.Create())
+            {
+                aes.KeySize = 256;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                aes.Key = key;
+                aes.IV = iv;
+
+                using (var ms = new MemoryStream())
+                using (var cs = new CryptoStream(ms, aes.CreateEncryptor(), CryptoStreamMode.Write))
+                {
+                    cs.Write(plaintext, 0, plaintext.Length);
+                    cs.FlushFinalBlock();
+                    return ms.ToArray();
+                }
+            }
+        }
+
+        private static byte[] DecryptAesCbc(byte[] key, byte[] iv, byte[] ciphertext)
+        {
+            using (var aes = Aes.Create())
+            {
+                aes.KeySize = 256;
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                aes.Key = key;
+                aes.IV = iv;
+
+                using (var ms = new MemoryStream())
+                using (var cs = new CryptoStream(ms, aes.CreateDecryptor(), CryptoStreamMode.Write))
+                {
+                    cs.Write(ciphertext, 0, ciphertext.Length);
+                    cs.FlushFinalBlock();
+                    return ms.ToArray();
+                }
+            }
         }
 
         private static byte[] ComputeHmac(string seed, string domain)
         {
-            using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(seed)))
+            return ComputeHmacRaw(Encoding.UTF8.GetBytes(seed), Encoding.UTF8.GetBytes(domain));
+        }
+
+        private static byte[] ComputeHmacRaw(byte[] key, byte[] data)
+        {
+            return ComputeHmacRaw(key, data, 0, data.Length);
+        }
+
+        private static byte[] ComputeHmacRaw(byte[] key, byte[] data, int offset, int count)
+        {
+            using (var hmac = new HMACSHA256(key))
             {
-                return hmac.ComputeHash(Encoding.UTF8.GetBytes(domain));
+                return hmac.ComputeHash(data, offset, count);
             }
         }
 

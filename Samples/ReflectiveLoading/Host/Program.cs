@@ -1,7 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,7 +13,16 @@ namespace Acme.ReflectiveSample.Host
 {
     internal static class Program
     {
-        public static async Task<int> Main(string[] args)
+        public static Task<int> Main(string[] args)
+        {
+            // Register a metadata-based resolver before touching any type from Contracts so renamed
+            // AssemblyDef names still resolve cleanly when files keep their original names on disk.
+            RegisterDirectoryResolver(AssemblyLoadContext.Default, AppContext.BaseDirectory);
+            return RunAsync(args);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static async Task<int> RunAsync(string[] args)
         {
             if (args.Length < 1)
             {
@@ -32,20 +42,30 @@ namespace Acme.ReflectiveSample.Host
             var loadContext = new PluginLoadContext(Path.GetDirectoryName(pluginPath)!);
             Assembly pluginAssembly = loadContext.LoadFromAssemblyPath(pluginPath);
 
-            // R7: Verify seed commitment marker on both Contracts and plugin assemblies when a seed is expected.
+            // R7: Verify seed commitment marker and reverse encrypted assembly identity/version metadata when seeded.
+            string pluginIdentity;
+            string pluginInfoVersion;
             if (!string.IsNullOrEmpty(expectedSeed))
             {
-                if (!VerifySeedMarker(typeof(IPlugin).Assembly, expectedSeed))
+                if (!TryReadSeededMetadata(typeof(IPlugin).Assembly, expectedSeed, out _))
                 {
                     Console.Error.WriteLine("REJECTED: Contracts assembly seed marker mismatch.");
                     return 10;
                 }
 
-                if (!VerifySeedMarker(pluginAssembly, expectedSeed))
+                if (!TryReadSeededMetadata(pluginAssembly, expectedSeed, out var reversed))
                 {
                     Console.Error.WriteLine("REJECTED: Plugin assembly seed marker mismatch or missing.");
                     return 11;
                 }
+
+                pluginIdentity = reversed.AssemblyFullName;
+                pluginInfoVersion = reversed.InformationalVersion;
+            }
+            else
+            {
+                pluginIdentity = pluginAssembly.FullName ?? string.Empty;
+                pluginInfoVersion = pluginAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? string.Empty;
             }
 
             // R7: Discover plugin types purely by structure (interface assignability, attribute presence, constructor shape).
@@ -74,7 +94,7 @@ namespace Acme.ReflectiveSample.Host
 
                 var plugin = (IPlugin)ctor.Invoke(new object[] { context });
                 string result = await plugin.ExecuteAsync("order-42");
-                Console.WriteLine($"protocol={metadata.ProtocolName};category={metadata.Category};result={result}");
+                Console.WriteLine($"assembly={pluginIdentity};infoVersion={pluginInfoVersion};protocol={metadata.ProtocolName};category={metadata.Category};result={result}");
                 discovered++;
             }
 
@@ -87,30 +107,115 @@ namespace Acme.ReflectiveSample.Host
             return 0;
         }
 
-        // Standalone zero-dependency seed marker verification matching Obfuscar.SeedMarker.
-        private static bool VerifySeedMarker(Assembly assembly, string seed)
+        private static Dictionary<string, string> IndexAssemblyNames(string directory)
         {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (!Directory.Exists(directory))
+                return map;
+
+            foreach (string dll in Directory.GetFiles(directory, "*.dll"))
+            {
+                try
+                {
+                    string? name = AssemblyName.GetAssemblyName(dll).Name;
+                    if (!string.IsNullOrEmpty(name))
+                        map[name] = dll;
+                }
+                catch
+                {
+                }
+            }
+            return map;
+        }
+
+        private static void RegisterDirectoryResolver(AssemblyLoadContext alc, string directory)
+        {
+            var index = IndexAssemblyNames(directory);
+            alc.Resolving += (context, assemblyName) =>
+            {
+                if (!string.IsNullOrEmpty(assemblyName.Name) && index.TryGetValue(assemblyName.Name, out string? path))
+                    return context.LoadFromAssemblyPath(path);
+                return null;
+            };
+        }
+
+        private sealed record ReversedAssemblyMetadata(
+            string AssemblyName,
+            string AssemblyFullName,
+            string AssemblyVersion,
+            string FileVersion,
+            string InformationalVersion,
+            string Title,
+            string Product,
+            string Configuration);
+
+        // Standalone zero-dependency seed marker verification & decryption matching Obfuscar.SeedMarker.
+        private static bool TryReadSeededMetadata(Assembly assembly, string seed, out ReversedAssemblyMetadata metadata)
+        {
+            metadata = null!;
             byte[] key = Encoding.UTF8.GetBytes(seed);
             byte[] nameHash = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("obfuscar:seed-marker:name"));
             string resourceName = Convert.ToHexString(nameHash, 0, 12).ToLowerInvariant();
             byte[] expectedToken = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("obfuscar:seed-marker:token"));
 
             using Stream? stream = assembly.GetManifestResourceStream(resourceName);
-            if (stream == null || stream.Length != expectedToken.Length)
+            if (stream == null)
                 return false;
 
-            byte[] actual = new byte[expectedToken.Length];
-            stream.ReadExactly(actual);
-            return CryptographicOperations.FixedTimeEquals(actual, expectedToken);
+            using var ms = new MemoryStream();
+            stream.CopyTo(ms);
+            byte[] envelope = ms.ToArray();
+            if (envelope.Length < 32 + 16 + 16 + 32)
+                return false;
+
+            if (!CryptographicOperations.FixedTimeEquals(envelope.AsSpan(0, 32), expectedToken))
+                return false;
+
+            int macOffset = envelope.Length - 32;
+            byte[] macKey = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("obfuscar:seed-marker:mac-key"));
+            byte[] expectedMac = HMACSHA256.HashData(macKey, envelope.AsSpan(0, macOffset));
+            if (!CryptographicOperations.FixedTimeEquals(envelope.AsSpan(macOffset, 32), expectedMac))
+                return false;
+
+            byte[] encKey = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes("obfuscar:seed-marker:enc-key"));
+            byte[] iv = envelope.AsSpan(32, 16).ToArray();
+            byte[] ciphertext = envelope.AsSpan(48, macOffset - 48).ToArray();
+
+            try
+            {
+                using var aes = Aes.Create();
+                aes.Key = encKey;
+                byte[] plaintext = aes.DecryptCbc(ciphertext, iv, PaddingMode.PKCS7);
+
+                using var pms = new MemoryStream(plaintext);
+                using var br = new BinaryReader(pms, Encoding.UTF8);
+                if (br.ReadByte() != 1)
+                    return false;
+
+                metadata = new ReversedAssemblyMetadata(
+                    br.ReadString(),
+                    br.ReadString(),
+                    br.ReadString(),
+                    br.ReadString(),
+                    br.ReadString(),
+                    br.ReadString(),
+                    br.ReadString(),
+                    br.ReadString());
+                return pms.Position == plaintext.Length;
+            }
+            catch (CryptographicException)
+            {
+                return false;
+            }
         }
 
         private sealed class PluginLoadContext : AssemblyLoadContext
         {
-            private readonly string _pluginDir;
+            private readonly Dictionary<string, string> _index;
 
             public PluginLoadContext(string pluginDir) : base(isCollectible: false)
             {
-                _pluginDir = pluginDir;
+                _index = IndexAssemblyNames(pluginDir);
             }
 
             protected override Assembly? Load(AssemblyName assemblyName)
@@ -119,8 +224,10 @@ namespace Acme.ReflectiveSample.Host
                 if (string.Equals(assemblyName.Name, typeof(IPlugin).Assembly.GetName().Name, StringComparison.OrdinalIgnoreCase))
                     return typeof(IPlugin).Assembly;
 
-                string candidate = Path.Combine(_pluginDir, assemblyName.Name + ".dll");
-                return File.Exists(candidate) ? LoadFromAssemblyPath(candidate) : null;
+                if (!string.IsNullOrEmpty(assemblyName.Name) && _index.TryGetValue(assemblyName.Name, out string? path))
+                    return LoadFromAssemblyPath(path);
+
+                return null;
             }
         }
     }

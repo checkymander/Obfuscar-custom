@@ -18,14 +18,32 @@ namespace ObfuscarTests
         private sealed class CollectibleLoadContext : AssemblyLoadContext
         {
             private readonly string _directory;
+            private readonly Dictionary<string, string> _byAssemblyName;
 
             public CollectibleLoadContext(string directory) : base(isCollectible: true)
             {
                 _directory = directory;
+                _byAssemblyName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (string dll in Directory.GetFiles(directory, "*.dll"))
+                {
+                    try
+                    {
+                        string asmName = AssemblyName.GetAssemblyName(dll).Name;
+                        if (!string.IsNullOrEmpty(asmName))
+                            _byAssemblyName[asmName] = dll;
+                    }
+                    catch
+                    {
+                    }
+                }
             }
 
             protected override Assembly Load(AssemblyName assemblyName)
             {
+                if (!string.IsNullOrEmpty(assemblyName.Name) &&
+                    _byAssemblyName.TryGetValue(assemblyName.Name, out string mappedPath))
+                    return LoadFromStream(new MemoryStream(File.ReadAllBytes(mappedPath)));
+
                 string candidate = Path.Combine(_directory, assemblyName.Name + ".dll");
                 if (File.Exists(candidate))
                     return LoadFromStream(new MemoryStream(File.ReadAllBytes(candidate)));
@@ -968,6 +986,163 @@ namespace Acme.Check
                 string textA = ExtractAllStrings(File.ReadAllBytes(seedADll));
                 Assert.DoesNotContain("seed-alpha", textA, StringComparison.Ordinal);
                 Assert.DoesNotContain("SeedMarker", textA, StringComparison.Ordinal);
+            }
+            finally
+            {
+                TryDeleteDir(root);
+            }
+        }
+
+        // ---------------- R4 & R7: Assembly identity renaming & reversible version/identity metadata ----------------
+
+        [Fact]
+        public void R4_And_R7_PluginAssemblyIdentityAndVersionString_HiddenInBinary_AndReversibleOnLoader()
+        {
+            string root = CreateTempDir("r4-r7-asm-identity");
+            try
+            {
+                string contractsSrc = @"
+using System;
+using System.Reflection;
+
+[assembly: AssemblyVersion(""1.4.0.0"")]
+[assembly: AssemblyFileVersion(""1.4.0.9"")]
+[assembly: AssemblyInformationalVersion(""1.4.0+contracts-sha"")]
+[assembly: AssemblyTitle(""ContractsTitleSecret"")]
+
+namespace Vendor.Contracts
+{
+    [AttributeUsage(AttributeTargets.Class)]
+    public sealed class TargetRefAttribute : Attribute
+    {
+        public Type RefType { get; }
+        public TargetRefAttribute(Type refType) { RefType = refType; }
+    }
+
+    public sealed class EchoRequest { public string Message { get; set; } = """"; }
+    public interface IEchoPlugin { string Echo(EchoRequest req); }
+}";
+
+                string pluginSrc = @"
+using System.Reflection;
+using Vendor.Contracts;
+
+[assembly: AssemblyVersion(""2.3.4.0"")]
+[assembly: AssemblyFileVersion(""2.3.4.5"")]
+[assembly: AssemblyInformationalVersion(""2.3.4+deadbeef"")]
+[assembly: AssemblyTitle(""EchoPluginTitle"")]
+[assembly: AssemblyProduct(""EchoSuiteProduct"")]
+[assembly: AssemblyConfiguration(""Release"")]
+
+namespace Vendor.Plugins
+{
+    [TargetRef(typeof(EchoRequest))]
+    public sealed class EchoPlugin : IEchoPlugin
+    {
+        public string Echo(EchoRequest req) => ""echo:"" + req.Message;
+    }
+}";
+
+                string inDir = Path.Combine(root, "in");
+                string outDir = Path.Combine(root, "out");
+                Directory.CreateDirectory(inDir);
+
+                string contractsDll = CompileCSharp(inDir, "Plugin.Contracts", contractsSrc);
+                CompileCSharp(inDir, "Plugin.Echo", pluginSrc, contractsDll);
+
+                const string seed = "echo-reversible-seed-2026";
+                // Separate runs: obfuscate Plugin.Contracts first, then Plugin.Echo with search path.
+                RunObfuscar($@"<?xml version='1.0'?>
+<Obfuscator>
+  <Var name='InPath' value='{inDir}' />
+  <Var name='OutPath' value='{outDir}' />
+  <Var name='Seed' value='{seed}' />
+  <Module file='$(InPath)\Plugin.Contracts.dll' />
+</Obfuscator>");
+
+                RunObfuscar($@"<?xml version='1.0'?>
+<Obfuscator>
+  <Var name='InPath' value='{inDir}' />
+  <Var name='OutPath' value='{outDir}' />
+  <Var name='Seed' value='{seed}' />
+  <AssemblySearchPath path='{inDir}' />
+  <Module file='$(InPath)\Plugin.Echo.dll' />
+</Obfuscator>");
+
+                string obfContractsPath = Path.Combine(outDir, "Plugin.Contracts.dll");
+                string obfEchoPath = Path.Combine(outDir, "Plugin.Echo.dll");
+
+                // Output filenames on disk remain unchanged.
+                Assert.True(File.Exists(obfContractsPath));
+                Assert.True(File.Exists(obfEchoPath));
+
+                // Raw binary scan: assembly names, module names, cross-assembly typeof() assembly names, and version attributes are absent.
+                string echoText = ExtractAllStrings(File.ReadAllBytes(obfEchoPath));
+                string contractsText = ExtractAllStrings(File.ReadAllBytes(obfContractsPath));
+                foreach (string forbidden in new[]
+                {
+                    "Plugin.Echo",
+                    "Plugin.Contracts",
+                    "2.3.4.5",
+                    "2.3.4+deadbeef",
+                    "EchoPluginTitle",
+                    "EchoSuiteProduct",
+                    "ContractsTitleSecret",
+                    "1.4.0+contracts-sha",
+                    seed
+                })
+                {
+                    Assert.DoesNotContain(forbidden, echoText, StringComparison.Ordinal);
+                    Assert.DoesNotContain(forbidden, contractsText, StringComparison.Ordinal);
+                }
+
+                // Offline verification & reversal from disk path without loading into CLR.
+                Assert.True(SeedMarker.TryReadMetadata(obfEchoPath, seed, out SeededAssemblyMetadata diskMeta));
+                Assert.Equal("Plugin.Echo", diskMeta.AssemblyName);
+                Assert.Equal("Plugin.Echo, Version=2.3.4.0, Culture=neutral, PublicKeyToken=null", diskMeta.AssemblyFullName);
+                Assert.Equal("2.3.4.0", diskMeta.AssemblyVersion);
+                Assert.Equal("2.3.4.5", diskMeta.FileVersion);
+                Assert.Equal("2.3.4+deadbeef", diskMeta.InformationalVersion);
+                Assert.Equal("EchoPluginTitle", diskMeta.Title);
+                Assert.Equal("EchoSuiteProduct", diskMeta.Product);
+                Assert.Equal("Release", diskMeta.Configuration);
+
+                // Wrong seed is rejected.
+                Assert.False(SeedMarker.TryReadMetadata(obfEchoPath, "wrong-seed", out _));
+
+                // Reflective loading via AssemblyLoadContext: resolves renamed dependency on disk and reverses identity + cross-assembly typeof().
+                var alc = new CollectibleLoadContext(outDir);
+                try
+                {
+                    Assembly loadedContracts = alc.LoadFileIntoMemory(obfContractsPath);
+                    Assembly loadedEcho = alc.LoadFileIntoMemory(obfEchoPath);
+
+                    Assert.NotEqual("Plugin.Echo", loadedEcho.GetName().Name);
+                    Assert.NotEqual("Plugin.Contracts", loadedContracts.GetName().Name);
+
+                    Assert.True(SeedMarker.TryReadMetadata(loadedEcho, seed, out SeededAssemblyMetadata runtimeMeta));
+                    Assert.Equal("Plugin.Echo, Version=2.3.4.0, Culture=neutral, PublicKeyToken=null", runtimeMeta.AssemblyFullName);
+                    Assert.Equal("2.3.4+deadbeef", runtimeMeta.InformationalVersion);
+
+                    Type attrType = loadedContracts.GetExportedTypes().Single(t => typeof(Attribute).IsAssignableFrom(t));
+                    Type ifaceType = loadedContracts.GetExportedTypes().Single(t => t.IsInterface);
+                    Type reqType = loadedContracts.GetExportedTypes().Single(t => !t.IsInterface && !typeof(Attribute).IsAssignableFrom(t));
+
+                    Type pluginType = loadedEcho.GetExportedTypes().Single(t => ifaceType.IsAssignableFrom(t));
+                    object attrObj = pluginType.GetCustomAttributes(attrType, false).Single();
+                    Type resolvedRefType = (Type)attrType.GetProperties().Single(p => p.PropertyType == typeof(Type)).GetValue(attrObj);
+                    Assert.Equal(reqType, resolvedRefType);
+
+                    object req = Activator.CreateInstance(reqType);
+                    reqType.GetProperties().Single().SetValue(req, "ping");
+                    object plugin = Activator.CreateInstance(pluginType);
+                    string reply = (string)ifaceType.GetMethods().Single().Invoke(plugin, new[] { req });
+                    Assert.Equal("echo:ping", reply);
+                }
+                finally
+                {
+                    alc.Unload();
+                }
             }
             finally
             {

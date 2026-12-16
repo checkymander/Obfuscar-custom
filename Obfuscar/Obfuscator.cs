@@ -68,6 +68,9 @@ namespace Obfuscar
 
         private int _uniqueMemberNameIndex;
 
+        // Seeded obfuscator pipeline; null when no Seed is configured (preserves upstream 2.2.40 behavior).
+        private SeededObfuscator _seededObfuscator;
+
         /// <summary>
         /// Creates an obfuscator initialized from a project file.
         /// </summary>
@@ -166,6 +169,12 @@ namespace Obfuscar
                 LogOutput(lExtraPath + ", ");
 
             Project.LoadAssemblies();
+
+            // Initialize seeded pipeline only when a Seed is configured.
+            if (Project.Settings.HasSeed)
+            {
+                _seededObfuscator = new SeededObfuscator(Project, Mapping);
+            }
         }
 
         /// <summary>
@@ -205,6 +214,13 @@ namespace Obfuscar
                     // ReSharper disable once AssignNullToNotNullAttribute
                     string outName = Path.Combine(outPath, fileName);
                     var parameters = new WriterParameters();
+                    if (_seededObfuscator != null)
+                    {
+                        // Enforce deterministic PE timestamp and MVID and strip Win32 version resources when seeded.
+                        parameters.DeterministicMvid = true;
+                        parameters.Timestamp = _seededObfuscator.GetDeterministicTimestamp(info);
+                        _seededObfuscator.StripWin32ResourcesIfEnabled(info.Definition.MainModule);
+                    }
                     if (Project.Settings.RegenerateDebugInfo)
                     {
                         if (IsOnWindows)
@@ -392,6 +408,12 @@ namespace Obfuscar
         /// </summary>
         public void RenameFields()
         {
+            if (_seededObfuscator != null)
+            {
+                _seededObfuscator.RenameFields();
+                return;
+            }
+
             if (!Project.Settings.RenameFields)
             {
                 return;
@@ -479,6 +501,12 @@ namespace Obfuscar
         /// </summary>
         public void RenameParams()
         {
+            if (_seededObfuscator != null)
+            {
+                _seededObfuscator.RenameParams();
+                return;
+            }
+
             foreach (AssemblyInfo info in Project.AssemblyList)
             {
                 // loop through the types
@@ -529,6 +557,12 @@ namespace Obfuscar
         /// </summary>
         public void RenameTypes()
         {
+            if (_seededObfuscator != null)
+            {
+                _seededObfuscator.RenameTypes();
+                return;
+            }
+
             //var typerenamemap = new Dictionary<string, string> (); // For patching the parameters of typeof(xx) attribute constructors
             foreach (AssemblyInfo info in Project.AssemblyList)
             {
@@ -839,6 +873,12 @@ namespace Obfuscar
 
         public void RenameProperties()
         {
+            if (_seededObfuscator != null)
+            {
+                _seededObfuscator.RenameProperties();
+                return;
+            }
+
             // do nothing if it was requested not to rename
             if (!Project.Settings.RenameProperties)
             {
@@ -956,6 +996,12 @@ namespace Obfuscar
 
         public void RenameEvents()
         {
+            if (_seededObfuscator != null)
+            {
+                _seededObfuscator.RenameEvents();
+                return;
+            }
+
             // do nothing if it was requested not to rename
             if (!Project.Settings.RenameEvents)
             {
@@ -1023,6 +1069,12 @@ namespace Obfuscar
 
         public void RenameMethods()
         {
+            if (_seededObfuscator != null)
+            {
+                _seededObfuscator.RenameMethods();
+                return;
+            }
+
             var baseSigNames = new Dictionary<TypeKey, Dictionary<ParamSig, NameGroup>>();
             foreach (AssemblyInfo info in Project.AssemblyList)
             {
@@ -1366,6 +1418,12 @@ namespace Obfuscar
         /// </summary>
         internal void HideStrings()
         {
+            if (_seededObfuscator != null)
+            {
+                _seededObfuscator.HideStrings();
+                return;
+            }
+
             foreach (AssemblyInfo info in Project.AssemblyList)
             {
                 AssemblyDefinition library = info.Definition;
@@ -1393,6 +1451,12 @@ namespace Obfuscar
 
         public void PostProcessing()
         {
+            if (_seededObfuscator != null)
+            {
+                _seededObfuscator.PostProcessing();
+                return;
+            }
+
             foreach (AssemblyInfo info in Project.AssemblyList)
             {
                 info.Definition.CleanAttributes();

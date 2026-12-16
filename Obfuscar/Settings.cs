@@ -38,10 +38,13 @@ namespace Obfuscar
             LogFilePath = Environment.ExpandEnvironmentVariables(vars.GetValue("LogFile", ""));
             MarkedOnly = XmlConvert.ToBoolean(vars.GetValue("MarkedOnly", "false"));
 
+            // Secret seed enabling deterministic, keyed-hash obfuscation; empty keeps exact upstream 2.2.40 behavior.
+            Seed = vars.GetValue("Seed", "");
+
             RenameFields = XmlConvert.ToBoolean(vars.GetValue("RenameFields", "true"));
             RenameProperties = XmlConvert.ToBoolean(vars.GetValue("RenameProperties", "true"));
             RenameEvents = XmlConvert.ToBoolean(vars.GetValue("RenameEvents", "true"));
-            KeepPublicApi = XmlConvert.ToBoolean(vars.GetValue("KeepPublicApi", "true"));
+            KeepPublicApi = XmlConvert.ToBoolean(vars.GetValue("KeepPublicApi", HasSeed ? "false" : "true"));
             HidePrivateApi = XmlConvert.ToBoolean(vars.GetValue("HidePrivateApi", "true"));
             ReuseNames = XmlConvert.ToBoolean(vars.GetValue("ReuseNames", "true"));
             UseUnicodeNames = XmlConvert.ToBoolean(vars.GetValue("UseUnicodeNames", "false"));
@@ -54,6 +57,12 @@ namespace Obfuscar
             RegenerateDebugInfo = XmlConvert.ToBoolean(vars.GetValue("RegenerateDebugInfo", "false"));
             AnalyzeXaml = XmlConvert.ToBoolean(vars.GetValue("AnalyzeXaml", "false"));
             CustomChars = vars.GetValue("CustomChars", "");
+
+            // Additional seeded-mode string/metadata protection and cross-assembly reference filters.
+            HideAttributeStrings = XmlConvert.ToBoolean(vars.GetValue("HideAttributeStrings", (HasSeed && HideStrings) ? "true" : "false"));
+            StripAssemblyMetadata = XmlConvert.ToBoolean(vars.GetValue("StripAssemblyMetadata", HasSeed ? "true" : "false"));
+            SkipAssemblies = vars.GetValue("SkipAssemblies", "");
+            SeededAssemblies = vars.GetValue("SeededAssemblies", "");
         }
 
         public bool RegenerateDebugInfo { get; }
@@ -93,5 +102,17 @@ namespace Obfuscar
         public bool AnalyzeXaml { get; }
 
         public string CustomChars { get; }
+
+        public string Seed { get; }
+
+        public bool HasSeed => !string.IsNullOrEmpty(Seed);
+
+        public bool HideAttributeStrings { get; }
+
+        public bool StripAssemblyMetadata { get; }
+
+        public string SkipAssemblies { get; }
+
+        public string SeededAssemblies { get; }
     }
 }

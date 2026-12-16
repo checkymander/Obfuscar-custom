@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Company>AcmeSecretCorp</Company>
+    <Product>AcmeSecretPlatform</Product>
+    <AssemblyTitle>AcmeSecretContractsTitle</AssemblyTitle>
+    <Description>Confidential plugin contract assembly</Description>
+    <Copyright>Copyright AcmeSecretCorp 2026</Copyright>
+  </PropertyGroup>
+</Project>

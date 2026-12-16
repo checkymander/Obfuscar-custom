@@ -24,8 +24,10 @@
 
 #endregion
 
+using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using Mono.Cecil;
 using Obfuscar.Helpers;
 
@@ -34,6 +36,7 @@ namespace Obfuscar
     class AssemblyCache : DefaultAssemblyResolver
     {
         private List<string> paths = new List<string>();
+        private readonly bool enableRuntimeFrameworkSearch;
 
         public AssemblyCache(Project project)
         {
@@ -42,6 +45,33 @@ namespace Obfuscar
 
             foreach (AssemblyInfo info in project.AssemblyList)
                 AddSearchDirectory(Path.GetDirectoryName(info.FileName));
+
+            // In seeded mode, also register the .NET shared runtime directory so modern (.NET 8/9/10)
+            // BCL facades (System.Runtime, System.Private.CoreLib) resolve reliably without manual ExtraFrameworkFolders.
+            enableRuntimeFrameworkSearch = project.Settings.HasSeed;
+            if (enableRuntimeFrameworkSearch)
+                AddRuntimeFrameworkDirectories();
+        }
+
+        private void AddRuntimeFrameworkDirectories()
+        {
+            string coreDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+            if (string.IsNullOrEmpty(coreDir) || !Directory.Exists(coreDir))
+                return;
+
+            AddSearchDirectory(coreDir);
+
+            // Also discover sibling Microsoft.NETCore.App runtime versions (e.g. targeting .NET 10 from a .NET 9 tool).
+            string sharedRoot = Path.GetDirectoryName(coreDir);
+            if (!string.IsNullOrEmpty(sharedRoot) && Directory.Exists(sharedRoot))
+            {
+                foreach (string versionDir in Directory.GetDirectories(sharedRoot)
+                    .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase))
+                {
+                    if (!string.Equals(versionDir, coreDir, StringComparison.OrdinalIgnoreCase))
+                        AddSearchDirectory(versionDir);
+                }
+            }
         }
 
         public TypeDefinition GetTypeDefinition(TypeReference type)

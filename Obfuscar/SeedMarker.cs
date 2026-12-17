@@ -25,6 +25,7 @@
 #endregion
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -46,7 +47,8 @@ namespace Obfuscar
             string informationalVersion,
             string title,
             string product,
-            string configuration)
+            string configuration,
+            IReadOnlyList<SeededNameEntry> renamedMembers = null)
         {
             AssemblyName = assemblyName ?? string.Empty;
             AssemblyFullName = assemblyFullName ?? string.Empty;
@@ -56,6 +58,7 @@ namespace Obfuscar
             Title = title ?? string.Empty;
             Product = product ?? string.Empty;
             Configuration = configuration ?? string.Empty;
+            RenamedMembers = renamedMembers ?? Array.Empty<SeededNameEntry>();
         }
 
         public string AssemblyName { get; }
@@ -66,6 +69,29 @@ namespace Obfuscar
         public string Title { get; }
         public string Product { get; }
         public string Configuration { get; }
+
+        /// <summary>
+        /// Original names of renamed fields and properties, so consumers that bind by name (for example
+        /// reflection based JSON) can restore them at runtime.
+        /// </summary>
+        public IReadOnlyList<SeededNameEntry> RenamedMembers { get; }
+    }
+
+    /// <summary>
+    /// One renamed field or property: the obfuscated type and member names, and the original member name.
+    /// </summary>
+    public sealed class SeededNameEntry
+    {
+        public SeededNameEntry(string renamedTypeName, string renamedMemberName, string originalName)
+        {
+            RenamedTypeName = renamedTypeName ?? string.Empty;
+            RenamedMemberName = renamedMemberName ?? string.Empty;
+            OriginalName = originalName ?? string.Empty;
+        }
+
+        public string RenamedTypeName { get; }
+        public string RenamedMemberName { get; }
+        public string OriginalName { get; }
     }
 
     /// <summary>
@@ -78,7 +104,8 @@ namespace Obfuscar
         private const string TokenDomain = "obfuscar:seed-marker:token";
         private const string EncKeyDomain = "obfuscar:seed-marker:enc-key";
         private const string MacKeyDomain = "obfuscar:seed-marker:mac-key";
-        private const byte PayloadFormatVersion = 1;
+        private const byte PayloadFormatVersion = 2;
+        private const byte MetadataOnlyFormatVersion = 1;
         private const int TokenLength = 32;
         private const int IvLength = 16;
         private const int MacLength = 32;
@@ -181,10 +208,14 @@ namespace Obfuscar
             return false;
         }
 
-        internal static void Embed(AssemblyDefinition assembly, string seed, SeededAssemblyMetadata metadata)
+        internal static void Embed(
+            AssemblyDefinition assembly,
+            string seed,
+            SeededAssemblyMetadata metadata,
+            IReadOnlyList<SeededNameEntry> renamedMembers = null)
         {
             string resourceName = GetResourceName(seed);
-            byte[] envelope = EncodeEnvelope(seed, metadata);
+            byte[] envelope = EncodeEnvelope(seed, metadata, renamedMembers);
 
             var resources = assembly.MainModule.Resources;
             for (int i = resources.Count - 1; i >= 0; i--)
@@ -197,12 +228,15 @@ namespace Obfuscar
         }
 
         // Encrypt-then-MAC deterministic envelope: [32B seedToken][16B deterministic IV][AES-256-CBC ciphertext][32B HMAC-SHA256].
-        private static byte[] EncodeEnvelope(string seed, SeededAssemblyMetadata metadata)
+        private static byte[] EncodeEnvelope(
+            string seed,
+            SeededAssemblyMetadata metadata,
+            IReadOnlyList<SeededNameEntry> renamedMembers = null)
         {
             byte[] token = GetToken(seed);
             byte[] encKey = ComputeHmac(seed, EncKeyDomain);
             byte[] macKey = ComputeHmac(seed, MacKeyDomain);
-            byte[] plaintext = SerializeMetadata(metadata);
+            byte[] plaintext = SerializeMetadata(metadata, renamedMembers);
 
             // SIV-style deterministic IV derived from (encKey, plaintext) keeps output reproducible across runs (R5).
             byte[] ivHash = ComputeHmacRaw(encKey, plaintext);
@@ -260,12 +294,15 @@ namespace Obfuscar
             }
         }
 
-        private static byte[] SerializeMetadata(SeededAssemblyMetadata metadata)
+        private static byte[] SerializeMetadata(
+            SeededAssemblyMetadata metadata,
+            IReadOnlyList<SeededNameEntry> renamedMembers = null)
         {
+            bool includeMembers = renamedMembers != null && renamedMembers.Count > 0;
             using (var ms = new MemoryStream())
             using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
             {
-                bw.Write(PayloadFormatVersion);
+                bw.Write(includeMembers ? PayloadFormatVersion : MetadataOnlyFormatVersion);
                 bw.Write(metadata?.AssemblyName ?? string.Empty);
                 bw.Write(metadata?.AssemblyFullName ?? string.Empty);
                 bw.Write(metadata?.AssemblyVersion ?? string.Empty);
@@ -274,6 +311,17 @@ namespace Obfuscar
                 bw.Write(metadata?.Title ?? string.Empty);
                 bw.Write(metadata?.Product ?? string.Empty);
                 bw.Write(metadata?.Configuration ?? string.Empty);
+                if (includeMembers)
+                {
+                    bw.Write(renamedMembers.Count);
+                    foreach (SeededNameEntry entry in renamedMembers)
+                    {
+                        bw.Write(entry.RenamedTypeName);
+                        bw.Write(entry.RenamedMemberName);
+                        bw.Write(entry.OriginalName);
+                    }
+                }
+
                 bw.Flush();
                 return ms.ToArray();
             }
@@ -291,7 +339,7 @@ namespace Obfuscar
                 using (var br = new BinaryReader(ms, Encoding.UTF8))
                 {
                     byte version = br.ReadByte();
-                    if (version != PayloadFormatVersion)
+                    if (version != PayloadFormatVersion && version != MetadataOnlyFormatVersion)
                         return false;
 
                     string asmName = br.ReadString();
@@ -303,15 +351,34 @@ namespace Obfuscar
                     string product = br.ReadString();
                     string configuration = br.ReadString();
 
+                    var renamedMembers = new List<SeededNameEntry>();
+                    if (version >= PayloadFormatVersion)
+                    {
+                        int count = br.ReadInt32();
+                        if (count < 0)
+                            return false;
+
+                        for (int i = 0; i < count; i++)
+                        {
+                            renamedMembers.Add(new SeededNameEntry(
+                                br.ReadString(), br.ReadString(), br.ReadString()));
+                        }
+                    }
+
                     if (ms.Position != data.Length)
                         return false;
 
                     metadata = new SeededAssemblyMetadata(
-                        asmName, asmFullName, asmVersion, fileVersion, infoVersion, title, product, configuration);
+                        asmName, asmFullName, asmVersion, fileVersion, infoVersion, title, product, configuration,
+                        renamedMembers);
                     return true;
                 }
             }
-            catch (EndOfStreamException)
+            catch (IOException)
+            {
+                return false;
+            }
+            catch (FormatException)
             {
                 return false;
             }

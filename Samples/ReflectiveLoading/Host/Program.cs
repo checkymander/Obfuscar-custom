@@ -147,7 +147,8 @@ namespace Acme.ReflectiveSample.Host
             string InformationalVersion,
             string Title,
             string Product,
-            string Configuration);
+            string Configuration,
+            IReadOnlyList<(string RenamedTypeName, string RenamedMemberName, string OriginalName)> RenamedMembers);
 
         // Standalone zero-dependency seed marker verification & decryption matching Obfuscar.SeedMarker.
         private static bool TryReadSeededMetadata(Assembly assembly, string seed, out ReversedAssemblyMetadata metadata)
@@ -189,21 +190,37 @@ namespace Acme.ReflectiveSample.Host
 
                 using var pms = new MemoryStream(plaintext);
                 using var br = new BinaryReader(pms, Encoding.UTF8);
-                if (br.ReadByte() != 1)
+                byte version = br.ReadByte();
+                if (version != 1 && version != 2)
+                    return false;
+
+                string asmName = br.ReadString();
+                string asmFullName = br.ReadString();
+                string asmVersion = br.ReadString();
+                string fileVersion = br.ReadString();
+                string infoVersion = br.ReadString();
+                string title = br.ReadString();
+                string product = br.ReadString();
+                string configuration = br.ReadString();
+
+                var renamedMembers = new List<(string, string, string)>();
+                if (version >= 2)
+                {
+                    int count = br.ReadInt32();
+                    if (count < 0)
+                        return false;
+                    for (int i = 0; i < count; i++)
+                        renamedMembers.Add((br.ReadString(), br.ReadString(), br.ReadString()));
+                }
+
+                if (pms.Position != plaintext.Length)
                     return false;
 
                 metadata = new ReversedAssemblyMetadata(
-                    br.ReadString(),
-                    br.ReadString(),
-                    br.ReadString(),
-                    br.ReadString(),
-                    br.ReadString(),
-                    br.ReadString(),
-                    br.ReadString(),
-                    br.ReadString());
-                return pms.Position == plaintext.Length;
+                    asmName, asmFullName, asmVersion, fileVersion, infoVersion, title, product, configuration, renamedMembers);
+                return true;
             }
-            catch (CryptographicException)
+            catch (Exception ex) when (ex is CryptographicException or IOException or FormatException)
             {
                 return false;
             }

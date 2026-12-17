@@ -144,6 +144,10 @@ namespace Obfuscar
         private readonly Dictionary<EventDefinition, (string Name, string CanonicalType)> _origEvents =
             new Dictionary<EventDefinition, (string, string)>(RefEqualityComparer<EventDefinition>.Instance);
 
+        // Renamed fields/properties kept with their original names so consumers can restore name-based binding at runtime.
+        private readonly List<(TypeDefinition Type, string NewName, string OriginalName)> _renamedMembers =
+            new List<(TypeDefinition, string, string)>();
+
         // Planned renames computed from pristine metadata.
         private readonly Dictionary<TypeDefinition, PlannedRename> _typePlans =
             new Dictionary<TypeDefinition, PlannedRename>(RefEqualityComparer<TypeDefinition>.Instance);
@@ -485,6 +489,17 @@ namespace Obfuscar
                             continue;
                         }
 
+                        // Record only public, non-compiler-generated fields (e.g., DTO fields and enum members);
+                        // private/internal implementation fields and compiler-generated backing/closure fields stay excluded.
+                        if (_project.Settings.EmbedMemberNames &&
+                            field.IsPublic &&
+                            !IsCompilerGenerated(type) &&
+                            !IsCompilerGenerated(field) &&
+                            !orig.Name.StartsWith("<", StringComparison.Ordinal))
+                        {
+                            _renamedMembers.Add((type, plan.NewName, orig.Name));
+                        }
+
                         field.Name = plan.NewName;
                         _mapping.UpdateField(fieldKey, ObfuscationStatus.Renamed, plan.NewName);
                     }
@@ -576,6 +591,14 @@ namespace Obfuscar
                         }
 
                         // Rename instead of dropping so structural reflection and custom attributes stay intact.
+                        // Record only public, non-compiler-generated properties for opt-in runtime name binding.
+                        if (_project.Settings.EmbedMemberNames &&
+                            prop.IsPublic() &&
+                            !IsCompilerGenerated(type) &&
+                            !IsCompilerGenerated(prop))
+                        {
+                            _renamedMembers.Add((type, plan.NewName, _origProps[prop].Name));
+                        }
                         prop.Name = plan.NewName;
                         _mapping.UpdateProperty(propKey, ObfuscationStatus.Renamed, plan.NewName);
                     }
@@ -772,8 +795,34 @@ namespace Obfuscar
                     }
                 }
 
-                // Embed non-reversible seed verification marker + encrypted original assembly identity/version metadata (R7).
-                SeedMarker.Embed(info.Definition, _project.Settings.Seed, _origAssemblyMetadata[info]);
+                // Embed non-reversible seed verification marker + encrypted original assembly identity/version metadata (R7)
+                // and (when enabled) original names of renamed public fields/properties.
+                List<SeededNameEntry> renamedMembers = null;
+                if (_project.Settings.EmbedMemberNames)
+                {
+                    ModuleDefinition ownerModule = info.Definition.MainModule;
+                    renamedMembers = new List<SeededNameEntry>();
+                    foreach ((TypeDefinition type, string newName, string originalName) in _renamedMembers)
+                    {
+                        if (type.Module != ownerModule)
+                            continue;
+
+                        // Convert Cecil's '/' nested-type separator to CLR Reflection's '+' so Type.FullName matches at runtime.
+                        string clrTypeName = type.FullName.Replace('/', '+');
+                        renamedMembers.Add(new SeededNameEntry(clrTypeName, newName, originalName));
+                    }
+
+                    renamedMembers.Sort((a, b) =>
+                    {
+                        int cmp = string.CompareOrdinal(a.RenamedTypeName, b.RenamedTypeName);
+                        if (cmp != 0) return cmp;
+                        cmp = string.CompareOrdinal(a.RenamedMemberName, b.RenamedMemberName);
+                        if (cmp != 0) return cmp;
+                        return string.CompareOrdinal(a.OriginalName, b.OriginalName);
+                    });
+                }
+
+                SeedMarker.Embed(info.Definition, _project.Settings.Seed, _origAssemblyMetadata[info], renamedMembers);
 
                 // Rename AssemblyDef/ModuleDef/AssemblyRef names so caller assembly names do not remain in #Strings or cross-assembly typeof() #Blob entries (R4).
                 if (_project.Settings.RenameAssemblies)
@@ -2246,6 +2295,20 @@ namespace Obfuscar
 
             if (type.FullName.IndexOf("<PrivateImplementationDetails>", StringComparison.Ordinal) >= 0)
                 return true;
+
+            return false;
+        }
+
+        private static bool IsCompilerGenerated(Mono.Cecil.ICustomAttributeProvider provider)
+        {
+            if (provider == null || !provider.HasCustomAttributes)
+                return false;
+
+            foreach (CustomAttribute ca in provider.CustomAttributes)
+            {
+                if (ca.AttributeType.FullName == "System.Runtime.CompilerServices.CompilerGeneratedAttribute")
+                    return true;
+            }
 
             return false;
         }

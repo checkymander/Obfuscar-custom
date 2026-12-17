@@ -62,6 +62,7 @@ namespace Obfuscar
             HideAttributeStrings = XmlConvert.ToBoolean(vars.GetValue("HideAttributeStrings", (HasSeed && HideStrings) ? "true" : "false"));
             StripAssemblyMetadata = XmlConvert.ToBoolean(vars.GetValue("StripAssemblyMetadata", HasSeed ? "true" : "false"));
             RenameAssemblies = XmlConvert.ToBoolean(vars.GetValue("RenameAssemblies", HasSeed ? "true" : "false"));
+            EmbedMemberNames = XmlConvert.ToBoolean(vars.GetValue("EmbedMemberNames", HasSeed ? "true" : "false"));
             SkipAssemblies = vars.GetValue("SkipAssemblies", "");
             SeededAssemblies = vars.GetValue("SeededAssemblies", "");
         }
@@ -113,6 +114,8 @@ namespace Obfuscar
         public bool StripAssemblyMetadata { get; }
 
         public bool RenameAssemblies { get; }
+
+        public bool EmbedMemberNames { get; }
 
         public string SkipAssemblies { get; }
 

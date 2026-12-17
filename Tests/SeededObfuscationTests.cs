@@ -1107,6 +1107,11 @@ namespace Vendor.Plugins
                 Assert.Equal("EchoSuiteProduct", diskMeta.Product);
                 Assert.Equal("Release", diskMeta.Configuration);
 
+                // Original field/property names are recoverable, keyed by their obfuscated names.
+                Assert.True(SeedMarker.TryReadMetadata(obfContractsPath, seed, out SeededAssemblyMetadata contractsMeta));
+                SeededNameEntry messageEntry = Assert.Single(contractsMeta.RenamedMembers, e => e.OriginalName == "Message");
+                Assert.NotEqual("Message", messageEntry.RenamedMemberName);
+
                 // Wrong seed is rejected.
                 Assert.False(SeedMarker.TryReadMetadata(obfEchoPath, "wrong-seed", out _));
 
@@ -1128,6 +1133,10 @@ namespace Vendor.Plugins
                     Type ifaceType = loadedContracts.GetExportedTypes().Single(t => t.IsInterface);
                     Type reqType = loadedContracts.GetExportedTypes().Single(t => !t.IsInterface && !typeof(Attribute).IsAssignableFrom(t));
 
+                    Assert.Equal(messageEntry.RenamedTypeName, reqType.FullName);
+                    Assert.NotNull(reqType.GetProperty(messageEntry.RenamedMemberName));
+                    Assert.Null(reqType.GetProperty("Message"));
+
                     Type pluginType = loadedEcho.GetExportedTypes().Single(t => ifaceType.IsAssignableFrom(t));
                     object attrObj = pluginType.GetCustomAttributes(attrType, false).Single();
                     Type resolvedRefType = (Type)attrType.GetProperties().Single(p => p.PropertyType == typeof(Type)).GetValue(attrObj);
@@ -1138,6 +1147,113 @@ namespace Vendor.Plugins
                     object plugin = Activator.CreateInstance(pluginType);
                     string reply = (string)ifaceType.GetMethods().Single().Invoke(plugin, new[] { req });
                     Assert.Equal("echo:ping", reply);
+                }
+                finally
+                {
+                    alc.Unload();
+                }
+            }
+            finally
+            {
+                TryDeleteDir(root);
+            }
+        }
+
+        [Fact]
+        public void R7_RenamedMembers_HandlesNestedGenericEnums_ExcludesPrivate_AndRespectsToggle()
+        {
+            string root = CreateTempDir("r7-member-map");
+            try
+            {
+                string src = @"
+namespace Vendor.Dtos
+{
+    public enum OrderStatus
+    {
+        Pending,
+        Approved
+    }
+
+    public sealed class OuterContainer
+    {
+        private string _privateSecretField = ""hidden"";
+        private int PrivateSecretProp { get; set; }
+        public string PublicField = ""pub"";
+
+        public string ReadPrivate() => _privateSecretField + PrivateSecretProp;
+
+        public sealed class NestedPayload
+        {
+            public string CorrelationId { get; set; } = """";
+        }
+    }
+
+    public sealed class GenericEnvelope<T>
+    {
+        public T? Data { get; set; }
+    }
+}";
+
+                string inDir = Path.Combine(root, "in");
+                string outEnabled = Path.Combine(root, "out-enabled");
+                string outDisabled = Path.Combine(root, "out-disabled");
+                Directory.CreateDirectory(inDir);
+                CompileCSharp(inDir, "DtoLib", src);
+
+                const string seed = "dto-map-seed-2026";
+                RunObfuscar($@"<?xml version='1.0'?>
+<Obfuscator>
+  <Var name='InPath' value='{inDir}' />
+  <Var name='OutPath' value='{outEnabled}' />
+  <Var name='Seed' value='{seed}' />
+  <Module file='$(InPath)\DtoLib.dll' />
+</Obfuscator>");
+
+                RunObfuscar($@"<?xml version='1.0'?>
+<Obfuscator>
+  <Var name='InPath' value='{inDir}' />
+  <Var name='OutPath' value='{outDisabled}' />
+  <Var name='Seed' value='{seed}' />
+  <Var name='EmbedMemberNames' value='false' />
+  <Module file='$(InPath)\DtoLib.dll' />
+</Obfuscator>");
+
+                string enabledDll = Path.Combine(outEnabled, "DtoLib.dll");
+                string disabledDll = Path.Combine(outDisabled, "DtoLib.dll");
+
+                // EmbedMemberNames=false produces an empty member map (v1 envelope).
+                Assert.True(SeedMarker.TryReadMetadata(disabledDll, seed, out SeededAssemblyMetadata disabledMeta));
+                Assert.Empty(disabledMeta.RenamedMembers);
+
+                // EmbedMemberNames=true (default) records public fields/properties/enums and excludes private members.
+                Assert.True(SeedMarker.TryReadMetadata(enabledDll, seed, out SeededAssemblyMetadata meta));
+                Assert.DoesNotContain(meta.RenamedMembers, e => e.OriginalName == "_privateSecretField");
+                Assert.DoesNotContain(meta.RenamedMembers, e => e.OriginalName == "PrivateSecretProp");
+                Assert.Contains(meta.RenamedMembers, e => e.OriginalName == "PublicField");
+                Assert.Contains(meta.RenamedMembers, e => e.OriginalName == "Approved");
+
+                var nestedEntry = Assert.Single(meta.RenamedMembers, e => e.OriginalName == "CorrelationId");
+                Assert.Contains("+", nestedEntry.RenamedTypeName);
+                Assert.DoesNotContain("/", nestedEntry.RenamedTypeName);
+
+                var genericEntry = Assert.Single(meta.RenamedMembers, e => e.OriginalName == "Data");
+
+                // Verify runtime CLR Type.FullName matches for both nested and generic types.
+                var alc = new CollectibleLoadContext(outEnabled);
+                try
+                {
+                    Assembly loaded = alc.LoadFileIntoMemory(enabledDll);
+                    Type outerType = loaded.GetExportedTypes().Single(t => t.GetNestedTypes().Length == 1);
+                    Type nestedType = outerType.GetNestedTypes().Single();
+                    Type genericDef = loaded.GetExportedTypes().Single(t => t.IsGenericTypeDefinition);
+                    Type closedGeneric = genericDef.MakeGenericType(nestedType);
+
+                    Assert.Equal(nestedEntry.RenamedTypeName, nestedType.FullName);
+                    Assert.NotNull(nestedType.GetProperty(nestedEntry.RenamedMemberName));
+
+                    string normalizedGenericName = (closedGeneric.IsGenericType ? closedGeneric.GetGenericTypeDefinition() : closedGeneric).FullName;
+                    Assert.Equal(genericEntry.RenamedTypeName, normalizedGenericName);
+                    Assert.NotNull(closedGeneric.GetProperty(genericEntry.RenamedMemberName));
                 }
                 finally
                 {

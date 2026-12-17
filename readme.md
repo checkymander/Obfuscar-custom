@@ -34,6 +34,7 @@ Configure seeded obfuscation via standard `<Var name="..." value="..." />` entri
 | `HideAttributeStrings` | `false` | Matches `HideStrings` (`true`) | Encodes string (`string`, `string[]`, `object`, `object[]`) arguments on caller-defined custom attributes in `#Blob` and injects a deterministic runtime decoder into attribute constructors and property setters. |
 | `StripAssemblyMetadata` | `false` | `true` | Strips build/diagnostic metadata attributes (`AssemblyTitle`, `AssemblyProduct`, `AssemblyCompany`, `AssemblyConfiguration`, `AssemblyDescription`, `AssemblyCopyright`, `AssemblyTrademark`, `AssemblyInformationalVersion`, `AssemblyFileVersion`, `AssemblyMetadata`, `AssemblyCulture`, `DebuggerDisplay`, `DebuggerTypeProxy`, `GeneratedCode`, `Obsolete`) and removes the PE Win32 version resource (`VS_VERSION_INFO`). Original identity and version strings are preserved in encrypted form inside the seed marker resource. Set to `false` if an executable must retain Win32 icons/manifests. |
 | `RenameAssemblies` | `false` | `true` | Renames `AssemblyDef.Name`, `ModuleDef.Name`, seeded `AssemblyRef.Name`s, cross-assembly `typeof(...)` scopes, and seeded `[InternalsVisibleTo]` targets to deterministic seeded hashes while keeping the original filename on disk. Reflective loaders resolve renamed dependencies via `AssemblyLoadContext` (`AssemblyName.GetAssemblyName`) and can recover the original assembly name/version string via `SeedMarker.TryReadMetadata(...)`. |
+| `EmbedMemberNames` | `false` | `true` | Includes an encrypted reverse table of renamed **public**, non-compiler-generated fields (including enum members) and properties in the `SeedMarker` envelope (`SeededAssemblyMetadata.RenamedMembers`) so runtime consumers such as reflection-based JSON resolvers can restore original member names. Private/internal fields and compiler-generated members are never included. Set to `false` to emit metadata-only v1 envelopes with no member map. |
 | `SkipAssemblies` | `""` | `""` | Semicolon- or comma-separated assembly name patterns (wildcards or `^regex`) that must **not** be treated as seeded external dependencies during separate-run obfuscation (e.g., third-party NuGet libraries on `AssemblySearchPath`). |
 | `SeededAssemblies` | `""` | `""` | Optional allowlist of external assembly name patterns to treat as seeded dependencies. When empty, all non-framework assemblies resolved from search paths (excluding `SkipAssemblies` and `Exclude="true"` modules) are treated as seeded dependencies. |
 
@@ -83,14 +84,20 @@ Consumers that discover types structurally (interface assignability, constructor
   - `NullabilityInfoContext` looks up internal `NullableAttribute` by name and will not report nullability metadata if that compiler-generated type is renamed.
   - Enum member names are renamed (affecting `Enum.Parse`/`ToString`); use `<SkipEnums value="true" />` or `[Obfuscation(Exclude = true)]` when enum names must be preserved.
 
-### Verifying the Seed Marker & Reversing Assembly Identity / Version Metadata
+### Verifying the Seed Marker & Reversing Assembly Identity / Member Names
 
-Each seeded assembly embeds an opaque manifest resource derived via `HMAC-SHA256` from `Seed` containing an Encrypt-then-MAC (`AES-256-CBC` + `HMAC-SHA256`, deterministic SIV-style IV) envelope with the original `AssemblyName`, `AssemblyFullName`, `AssemblyVersion`, `FileVersion`, `InformationalVersion`, `Title`, `Product`, and `Configuration` — without revealing the seed or any plain text.
+Each seeded assembly embeds an opaque manifest resource derived via `HMAC-SHA256` from `Seed` containing an Encrypt-then-MAC (`AES-256-CBC` + `HMAC-SHA256`, deterministic SIV-style IV) envelope with the original `AssemblyName`, `AssemblyFullName`, `AssemblyVersion`, `FileVersion`, `InformationalVersion`, `Title`, `Product`, `Configuration`, and (when `EmbedMemberNames=true`, format v2) `RenamedMembers` for public fields/properties — without revealing the seed or any plain text.
+
+- `RenamedTypeName` uses CLR Reflection syntax (`+` for nested types, open generic definition for generic types). When looking up a closed generic DTO at runtime (e.g. `Response<Order>`), normalize via `(type.IsGenericType ? type.GetGenericTypeDefinition() : type).FullName`.
+- Note for `System.Text.Json`: `RenamedMembers` covers public fields, properties, and enum members; parameterized constructors / C# `record` positional parameters still bind by parameter name unless skipped or handled separately.
 
 Verify and reverse it via `Obfuscar.SeedMarker.Verify(...)` / `Obfuscar.SeedMarker.TryReadMetadata(...)` (accepting either a loaded `Assembly` or a file path), or without referencing `Obfuscar.dll` at runtime (see [`Samples/ReflectiveLoading/Host/Program.cs`](Samples/ReflectiveLoading/Host/Program.cs)):
 
 ```csharp
-static bool TryReadSeededMetadata(Assembly assembly, string seed, out (string Name, string FullName, string Version, string FileVersion, string InfoVersion) meta)
+static bool TryReadSeededMetadata(
+    Assembly assembly,
+    string seed,
+    out (string Name, string FullName, string Version, string FileVersion, string InfoVersion, List<(string Type, string Member, string Original)> Members) meta)
 {
     meta = default;
     byte[] key = Encoding.UTF8.GetBytes(seed);
@@ -116,9 +123,26 @@ static bool TryReadSeededMetadata(Assembly assembly, string seed, out (string Na
     aes.Key = encKey;
     byte[] plain = aes.DecryptCbc(env.AsSpan(48, macOffset - 48), env.AsSpan(32, 16), PaddingMode.PKCS7);
 
-    using var br = new BinaryReader(new MemoryStream(plain), Encoding.UTF8);
-    if (br.ReadByte() != 1) return false;
-    meta = (br.ReadString(), br.ReadString(), br.ReadString(), br.ReadString(), br.ReadString());
+    using var pms = new MemoryStream(plain);
+    using var br = new BinaryReader(pms, Encoding.UTF8);
+    byte version = br.ReadByte();
+    if (version != 1 && version != 2) return false;
+
+    string name = br.ReadString(), fullName = br.ReadString(), ver = br.ReadString();
+    string fileVer = br.ReadString(), infoVer = br.ReadString();
+    _ = br.ReadString(); _ = br.ReadString(); _ = br.ReadString(); // title, product, config
+
+    var members = new List<(string, string, string)>();
+    if (version >= 2)
+    {
+        int count = br.ReadInt32();
+        if (count < 0) return false;
+        for (int i = 0; i < count; i++)
+            members.Add((br.ReadString(), br.ReadString(), br.ReadString()));
+    }
+    if (pms.Position != plain.Length) return false;
+
+    meta = (name, fullName, ver, fileVer, infoVer, members);
     return true;
 }
 ```

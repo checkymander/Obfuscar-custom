@@ -153,29 +153,28 @@ namespace Obfuscar
 
         // Pronounceable syllables: onset + vowel + optional coda. Every syllable starts with a consonant, so a
         // name can never start with a digit or collide with a framework type name that starts with a vowel.
-        // Single consonants, plain vowels and open syllables are listed more than once so they come up more often.
-        private static readonly string[] SyllableOnsets =
-        {
-            "b", "b", "c", "c", "d", "d", "f", "f", "g", "g", "h", "h", "k", "k", "l", "l", "m", "m", "n", "n",
-            "p", "p", "r", "r", "s", "s", "t", "t", "v", "v", "z",
-            "br", "cr", "dr", "fr", "gr", "pr", "tr", "bl", "cl", "fl", "gl", "pl", "sl", "sm", "sn", "sw",
-            "st", "sp", "sc", "ch", "sh", "th",
-        };
-
+        // Plain letters and open syllables are weighted up; clusters only follow an open syllable.
         private static readonly string[] SyllableSimpleOnsets =
         {
             "b", "c", "d", "f", "g", "h", "k", "l", "m", "n", "p", "r", "s", "t", "v", "z",
         };
 
+        private static readonly string[] SyllableClusterOnsets =
+        {
+            "br", "cr", "dr", "fr", "gr", "pr", "tr", "bl", "cl", "fl", "gl", "pl", "sl", "sw", "sh", "ch", "th", "st", "sp",
+        };
+
         private static readonly string[] SyllableVowels =
         {
-            "a", "a", "e", "e", "i", "i", "o", "o", "u", "u", "ai", "ea", "ou", "ie", "oo", "io",
+            "a", "a", "a", "a", "e", "e", "e", "e", "i", "i", "i", "i", "o", "o", "o", "o", "u", "u", "u", "ai", "ea", "ou", "ie", "oo",
         };
 
         private static readonly string[] SyllableCodas =
         {
-            "", "", "", "", "", "", "n", "n", "r", "r", "l", "s", "t", "d", "m", "k", "st", "nd", "nt", "ng", "ck", "th",
+            "", "", "", "", "", "", "", "", "", "n", "r", "l", "s", "t", "d", "m", "k", "ng", "ck",
         };
+
+        private const int ClusterOnsetPercent = 35;
 
         // Syllable counts per kind of symbol. Members need about 40 bits to stay unique inside a type, which is
         // three syllables; namespaces are shared by few names and can be shorter.
@@ -226,7 +225,14 @@ namespace Obfuscar
             for (int i = 0; i < syllables; i++)
             {
                 // A consonant cluster after a closed syllable reads as a run of consonants, so keep those simple.
-                builder.Append(Pick(ref value, closed ? SyllableSimpleOnsets : SyllableOnsets));
+                bool cluster = !closed;
+                if (cluster)
+                {
+                    value = BigInteger.DivRem(value, 100, out BigInteger clusterRoll);
+                    cluster = (int)clusterRoll < ClusterOnsetPercent;
+                }
+
+                builder.Append(Pick(ref value, cluster ? SyllableClusterOnsets : SyllableSimpleOnsets));
                 builder.Append(Pick(ref value, SyllableVowels));
                 string coda = Pick(ref value, SyllableCodas);
                 builder.Append(coda);

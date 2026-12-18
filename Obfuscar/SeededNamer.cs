@@ -44,6 +44,7 @@ namespace Obfuscar
         private readonly byte[] _seedBytes;
         private readonly string _alphabet;
         private readonly int _nameLength;
+        private readonly bool _usePseudowords;
         private readonly byte[] _attrKey;
         private readonly char _attrSentinel0;
         private readonly char _attrSentinel1;
@@ -61,6 +62,12 @@ namespace Obfuscar
                 throw new ObfuscarException("Alphabet for seeded naming must contain at least 2 characters.");
 
             _nameLength = (int)Math.Ceiling(TargetEntropyBits / Math.Log(_alphabet.Length, 2.0));
+            _usePseudowords = settings.UsePseudowordNames;
+            if (!settings.UsePseudowordNames
+                && !string.Equals(settings.NameStyle, "hash", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ObfuscarException($"Unknown NameStyle '{settings.NameStyle}': expected 'hash' or 'pseudowords'.");
+            }
 
             // Derive deterministic custom-attribute string encryption key and sentinel prefix.
             _attrKey = ComputeHmac("attrstr-key", "v1");
@@ -126,15 +133,125 @@ namespace Obfuscar
             Buffer.BlockCopy(hash, 0, unsignedBytes, 0, 16);
             BigInteger value = new BigInteger(unsignedBytes);
 
-            int baseLen = _alphabet.Length;
-            char[] result = new char[_nameLength];
-            for (int i = 0; i < _nameLength; i++)
+            return _usePseudowords
+                ? ToPseudoword(value, domain)
+                : ToAlphabet(value, _alphabet, _nameLength);
+        }
+
+        private static string ToAlphabet(BigInteger value, string alphabet, int length)
+        {
+            int baseLen = alphabet.Length;
+            char[] result = new char[length];
+            for (int i = 0; i < length; i++)
             {
                 value = BigInteger.DivRem(value, baseLen, out BigInteger rem);
-                result[i] = _alphabet[(int)rem];
+                result[i] = alphabet[(int)rem];
             }
 
             return new string(result);
+        }
+
+        // Pronounceable syllables: onset + vowel + optional coda. Every syllable starts with a consonant, so a
+        // name can never start with a digit or collide with a framework type name that starts with a vowel.
+        // Single consonants, plain vowels and open syllables are listed more than once so they come up more often.
+        private static readonly string[] SyllableOnsets =
+        {
+            "b", "b", "c", "c", "d", "d", "f", "f", "g", "g", "h", "h", "k", "k", "l", "l", "m", "m", "n", "n",
+            "p", "p", "r", "r", "s", "s", "t", "t", "v", "v", "z",
+            "br", "cr", "dr", "fr", "gr", "pr", "tr", "bl", "cl", "fl", "gl", "pl", "sl", "sm", "sn", "sw",
+            "st", "sp", "sc", "ch", "sh", "th",
+        };
+
+        private static readonly string[] SyllableSimpleOnsets =
+        {
+            "b", "c", "d", "f", "g", "h", "k", "l", "m", "n", "p", "r", "s", "t", "v", "z",
+        };
+
+        private static readonly string[] SyllableVowels =
+        {
+            "a", "a", "e", "e", "i", "i", "o", "o", "u", "u", "ai", "ea", "ou", "ie", "oo", "io",
+        };
+
+        private static readonly string[] SyllableCodas =
+        {
+            "", "", "", "", "", "", "n", "n", "r", "r", "l", "s", "t", "d", "m", "k", "st", "nd", "nt", "ng", "ck", "th",
+        };
+
+        // Syllable counts per kind of symbol. Members need about 40 bits to stay unique inside a type, which is
+        // three syllables; namespaces are shared by few names and can be shorter.
+        private static readonly Dictionary<string, int[]> SyllableCounts = new Dictionary<string, int[]>
+        {
+            { "ns", new[] { 2, 3 } },
+            { "asm", new[] { 3, 4 } },
+            { "type", new[] { 3, 4 } },
+            { "method", new[] { 2, 4 } },
+            { "fwd", new[] { 3, 4 } },
+        };
+
+        // Lower-case first letter for things that are lower-case in ordinary C# code.
+        private static readonly HashSet<string> LowerCaseDomains = new HashSet<string>
+        {
+            "field", "prop", "event", "param", "tparam", "mparam",
+        };
+
+        // Object members and C# keywords that a renamed symbol must never be called.
+        private static readonly HashSet<string> ReservedNames = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "ToString", "Equals", "GetHashCode", "Finalize", "GetType", "MemberwiseClone", "Dispose", "Close",
+            "GetTypeCode",
+            "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const",
+            "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit",
+            "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int",
+            "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out",
+            "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed",
+            "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try",
+            "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while",
+            "add", "alias", "and", "ascending", "async", "await", "by", "descending", "dynamic", "equals", "from", "get",
+            "global", "group", "into", "join", "let", "nameof", "not", "notnull", "on", "or", "orderby", "partial",
+            "record", "remove", "select", "set", "unmanaged", "value", "var", "when", "where", "with", "yield",
+        };
+
+        private static string ToPseudoword(BigInteger value, string domain)
+        {
+            int[] range;
+            if (!SyllableCounts.TryGetValue(domain, out range))
+            {
+                range = new[] { 3, 4 };
+            }
+
+            var builder = new StringBuilder();
+            value = BigInteger.DivRem(value, range[1] - range[0] + 1, out BigInteger syllableRem);
+            int syllables = range[0] + (int)syllableRem;
+            bool closed = false;
+            for (int i = 0; i < syllables; i++)
+            {
+                // A consonant cluster after a closed syllable reads as a run of consonants, so keep those simple.
+                builder.Append(Pick(ref value, closed ? SyllableSimpleOnsets : SyllableOnsets));
+                builder.Append(Pick(ref value, SyllableVowels));
+                string coda = Pick(ref value, SyllableCodas);
+                builder.Append(coda);
+                closed = coda.Length > 0;
+            }
+
+            string word = builder.ToString();
+            if (ReservedNames.Contains(word) || ReservedNames.Contains(char.ToUpperInvariant(word[0]) + word.Substring(1)))
+            {
+                // Keep the name unique and deterministic without ever landing on a reserved word.
+                word += "el";
+            }
+
+            if (!LowerCaseDomains.Contains(domain))
+            {
+                word = char.ToUpperInvariant(word[0]) + word.Substring(1);
+            }
+
+            return word;
+        }
+
+        private static string Pick(ref BigInteger value, string[] choices)
+        {
+            value = BigInteger.DivRem(value, choices.Length, out BigInteger rem);
+            return choices[(int)rem];
         }
 
         public string HashNamespace(string originalNamespace)

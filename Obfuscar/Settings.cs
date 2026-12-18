@@ -63,6 +63,8 @@ namespace Obfuscar
             StripAssemblyMetadata = XmlConvert.ToBoolean(vars.GetValue("StripAssemblyMetadata", HasSeed ? "true" : "false"));
             RenameAssemblies = XmlConvert.ToBoolean(vars.GetValue("RenameAssemblies", HasSeed ? "true" : "false"));
             EmbedMemberNames = XmlConvert.ToBoolean(vars.GetValue("EmbedMemberNames", HasSeed ? "true" : "false"));
+        // Seeded name look: "hash" (high-entropy letters) or "pseudowords" (pronounceable, word-like identifiers).
+        NameStyle = vars.GetValue("NameStyle", "hash");
             SkipAssemblies = vars.GetValue("SkipAssemblies", "");
             SeededAssemblies = vars.GetValue("SeededAssemblies", "");
         }
@@ -116,6 +118,10 @@ namespace Obfuscar
         public bool RenameAssemblies { get; }
 
         public bool EmbedMemberNames { get; }
+
+        public bool UsePseudowordNames => string.Equals(NameStyle, "pseudowords", StringComparison.OrdinalIgnoreCase);
+
+        public string NameStyle { get; }
 
         public string SkipAssemblies { get; }
 

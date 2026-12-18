@@ -1265,5 +1265,119 @@ namespace Vendor.Dtos
                 TryDeleteDir(root);
             }
         }
+
+        private static readonly HashSet<string> Reserved = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "ToString", "Equals", "GetHashCode", "Finalize", "GetType", "MemberwiseClone", "Dispose", "Close",
+            "abstract", "as", "base", "bool", "break", "byte", "case", "catch", "char", "checked", "class", "const",
+            "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit",
+            "extern", "false", "finally", "fixed", "float", "for", "foreach", "goto", "if", "implicit", "in", "int",
+            "interface", "internal", "is", "lock", "long", "namespace", "new", "null", "object", "operator", "out",
+            "override", "params", "private", "protected", "public", "readonly", "ref", "return", "sbyte", "sealed",
+            "short", "sizeof", "stackalloc", "static", "string", "struct", "switch", "this", "throw", "true", "try",
+            "typeof", "uint", "ulong", "unchecked", "unsafe", "ushort", "using", "virtual", "void", "volatile", "while",
+        };
+
+        [Fact]
+        public void R8_PseudowordNames_AreWordLike_Deterministic_AndNeverReserved()
+        {
+            string root = CreateTempDir("r8-words");
+            try
+            {
+                string source = @"
+namespace Acme.Payments.Core
+{
+    public class LedgerService<TAccount>
+    {
+        public int TransactionCount;
+        public string LedgerName { get; set; } = ""default"";
+        public event System.EventHandler? Settled;
+
+        public TAccount ProcessOrder<TItem>(TAccount account, TItem item, int retryLimit)
+        {
+            Settled?.Invoke(this, System.EventArgs.Empty);
+            TransactionCount += retryLimit;
+            return account;
+        }
+
+        public class EntryRecord
+        {
+            public string Memo = ""memo"";
+        }
+    }
+}";
+                string inPath = Path.Combine(root, "in");
+                Directory.CreateDirectory(inPath);
+                CompileCSharp(inPath, "SampleR8", source);
+
+                string MakeXml(string outPath, string seed) => $@"<?xml version='1.0'?>
+<Obfuscator>
+  <Var name='InPath' value='{inPath}' />
+  <Var name='OutPath' value='{outPath}' />
+  <Var name='Seed' value='{seed}' />
+  <Var name='NameStyle' value='pseudowords' />
+  <Module file='$(InPath)\SampleR8.dll' />
+</Obfuscator>";
+
+                string outA = Path.Combine(root, "out-a");
+                string outA2 = Path.Combine(root, "out-a2");
+                string outB = Path.Combine(root, "out-b");
+                RunObfuscar(MakeXml(outA, "build-seed-001"));
+                RunObfuscar(MakeXml(outA2, "build-seed-001"));
+                RunObfuscar(MakeXml(outB, "build-seed-002"));
+
+                List<string> ReadNames(string path)
+                {
+                    using var asm = AssemblyDefinition.ReadAssembly(Path.Combine(path, "SampleR8.dll"));
+                    return asm.MainModule.GetTypes().Where(t => t.Name != "<Module>")
+                        .SelectMany(t => new[] { t.Namespace ?? "", t.Name.Split('`')[0] }
+                            .Concat(t.GenericParameters.Select(g => g.Name))
+                            .Concat(t.Fields.Select(f => f.Name))
+                            .Concat(t.Properties.Select(p => p.Name))
+                            .Concat(t.Events.Select(e => e.Name))
+                            .Concat(t.Methods.SelectMany(m => m.Parameters.Select(p => p.Name ?? ""))))
+                        .ToList();
+                }
+
+                List<string> names = ReadNames(outA);
+                Assert.True(names.Count >= 10);
+                Assert.Equal(names, ReadNames(outA2));
+                Assert.NotEqual(names, ReadNames(outB));
+
+                // Word-like: only letters, lower-case after the first character, and never a reserved name.
+                foreach (string name in names.Distinct().Where(n => n.Length > 0))
+                {
+                    Assert.Matches(@"^[A-Za-z][a-z]+$", name);
+                    Assert.False(Reserved.Contains(name), $"renamed symbol landed on reserved name '{name}'");
+                    Assert.False(Reserved.Contains(char.ToUpperInvariant(name[0]) + name.Substring(1)), $"name '{name}'");
+                }
+
+                // The casing ordinary C# uses: types, namespaces and methods upper-case, the rest lower-case.
+                using (var asm = AssemblyDefinition.ReadAssembly(Path.Combine(outA, "SampleR8.dll")))
+                {
+                    var ledger = asm.MainModule.Types.Single(t => t.IsPublic && t.GenericParameters.Count == 1);
+                    var method = ledger.Methods.Single(m => m.GenericParameters.Count == 1);
+                    Assert.Matches(@"^[A-Z][a-z]+(`\d+)?$", ledger.Name);
+                    Assert.Matches(@"^[A-Z][a-z]+$", ledger.Namespace);
+                    Assert.Matches(@"^[a-z][a-z]+$", ledger.Fields.First(f => f.FieldType.FullName == "System.Int32").Name);
+                    Assert.Matches(@"^[a-z][a-z]+$", ledger.Properties.Single().Name);
+                    Assert.Matches(@"^[a-z][a-z]+$", method.Parameters[0].Name);
+                    Assert.Matches(@"^[A-Z][a-z]+$", method.Name);
+                }
+
+                // Output still loads.
+                var alc = new AssemblyLoadContext("r8");
+                alc.LoadFromAssemblyPath(Path.Combine(outA, "SampleR8.dll")).GetTypes();
+
+                // Unknown styles are rejected instead of silently falling back.
+                Directory.CreateDirectory(Path.Combine(root, "out-bad"));
+                var ex = Assert.Throws<ObfuscarException>(() => RunObfuscar(MakeXml(Path.Combine(root, "out-bad"), "build-seed-001").Replace("pseudowords", "nonsense")));
+                Assert.Contains("NameStyle", ex.Message);
+            }
+            finally
+            {
+                TryDeleteDir(root);
+            }
+        }
     }
 }
